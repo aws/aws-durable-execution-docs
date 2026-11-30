@@ -39,6 +39,15 @@ end-to-end, combine at-most-once with a no-retry strategy.
 
 === "TypeScript"
 
+    `StepSemantics.AtLeastOnce` is the default. `StepSemantics.AtMostOnce` skips an
+    interrupted attempt. Version 3.2.0 renamed them from `AtLeastOncePerRetry` and
+    `AtMostOncePerRetry`, which still work as deprecated aliases.
+
+    The experimental `StepSemantics.AtLeastOnceAsync` does not wait for the result
+    checkpoint. If that checkpoint fails, the step and later steps run again, and the
+    step can return a different value. So do not use it for a step that generates an
+    idempotency key or an ID that later steps use.
+
     ```typescript
     --8<-- "examples/typescript/patterns/idempotency/choose-semantics.ts"
     ```

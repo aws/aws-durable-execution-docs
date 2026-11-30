@@ -14,7 +14,7 @@ const stepConfig: StepConfig<object> = {
   retryStrategy: createRetryStrategy({
     maxAttempts: 3,
   }),
-  semantics: StepSemantics.AtLeastOncePerRetry,
+  semantics: StepSemantics.AtLeastOnce,
 };
 
 export const handler = withDurableExecution(

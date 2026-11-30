@@ -774,7 +774,7 @@ attempts.
     `map` branch. For that step, the SDK aborts `StepContext.signal` and stops recording
     the step. The step's code can keep running until it observes the signal or Lambda
     freezes the environment. After the resume, an at-least-once step runs again, and an
-    `AtMostOncePerRetry` step records an interrupted attempt.
+    `AtMostOnce` step records an interrupted attempt.
 
 === "Python"
 

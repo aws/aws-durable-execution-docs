@@ -224,8 +224,10 @@ The step will checkpoint the last error after exhausting all retry attempts.
     - `retryStrategy` (optional) A function returning a `RetryDecision`. Use
         `createRetryStrategy()` to build one. See
         [Retry strategies](../error-handling/retries.md).
-    - `semantics` (optional) `StepSemantics.AtLeastOncePerRetry` (default) or
-        `StepSemantics.AtMostOncePerRetry`.
+    - `semantics` (optional) `StepSemantics.AtLeastOnce`, `StepSemantics.AtMostOnce`, or
+        `StepSemantics.AtLeastOnceAsync` (experimental). Defaults to the
+        `defaultStepSemantics` of `withDurableExecution`, which defaults to
+        `StepSemantics.AtLeastOnce`. See [StepSemantics](#stepsemantics).
     - `serdes` (optional) Custom `Serdes<T>` for the step result. See
         [Serialization](../state/serialization.md).
 
@@ -484,17 +486,34 @@ The step will checkpoint the last error after exhausting all retry attempts.
 
     ```typescript
     enum StepSemantics {
-      AtLeastOncePerRetry = "AT_LEAST_ONCE_PER_RETRY",
-      AtMostOncePerRetry  = "AT_MOST_ONCE_PER_RETRY",
+      AtMostOnce = "AT_MOST_ONCE_PER_RETRY",
+      AtLeastOnce = "AT_LEAST_ONCE_PER_RETRY",
+      AtLeastOnceAsync = "AT_LEAST_ONCE_ASYNC", // experimental
+      AtMostOncePerRetry = AtMostOnce, // deprecated
+      AtLeastOncePerRetry = AtLeastOnce, // deprecated
     }
     ```
 
-    - `AtLeastOncePerRetry` (default) Re-executes the step if the function replays before
+    - `AtLeastOnce` (default) Re-executes the step if the function replays before
         the SDK checkpoints the result. Safe for idempotent operations.
-    - `AtMostOncePerRetry` Executes the step at most once per retry attempt. If the function
+    - `AtMostOnce` Executes the step at most once per retry attempt. If the function
         replays before the SDK checkpoints the result, the SDK skips the step and throws a
         `StepError` whose `cause.name` equals `"StepInterruptedError"`. Use for operations
         with side effects.
+    - `AtLeastOnceAsync` (experimental) Works like `AtLeastOnce`, but the step returns its
+        result without waiting for the result checkpoint. So later steps start sooner. The
+        SDK saves results in order and saves all of them before the invocation ends. The
+        step runs again on replay only if the checkpoint call fails or the invocation stops
+        before the call finishes, for example at the timeout. Later steps then run again
+        too, and the step can return a different value. So keep `AtLeastOnce` on a step
+        whose result must stay the same for later steps, such as a generated ID or an
+        idempotency key. A failed attempt still waits for its checkpoint. This value may
+        change or be removed in a future release.
+
+    `AtLeastOncePerRetry` and `AtMostOncePerRetry` are deprecated aliases of `AtLeastOnce`
+    and `AtMostOnce`. They have the same values, so existing code keeps working.
+
+    Version 3.2.0 added `AtLeastOnce`, `AtMostOnce`, and `AtLeastOnceAsync`.
 
 === "Python"
 
@@ -784,6 +803,17 @@ Configure step behavior using `StepConfig`:
 
     ```typescript
     --8<-- "examples/typescript/operations/steps/process-data.ts"
+    ```
+
+    To set the semantics of every step that does not set its own, pass
+    `defaultStepSemantics` to `withDurableExecution`. It applies to steps in child
+    contexts, `map` items, and `parallel` branches too. A step's own `semantics` wins.
+    The default is `StepSemantics.AtLeastOnce`.
+
+    ```typescript
+    export const handler = withDurableExecution(myHandler, {
+      defaultStepSemantics: StepSemantics.AtLeastOnceAsync,
+    });
     ```
 
 === "Python"
