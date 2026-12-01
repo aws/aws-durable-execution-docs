@@ -11,7 +11,7 @@ export const handler = withDurableExecution(async (event, context) => {
       async (stepCtx) => {
         return chargePayment((event as { amount: number }).amount);
       },
-      { semantics: StepSemantics.AtMostOncePerRetry },
+      { semantics: StepSemantics.AtMostOnce },
     );
     return { status: "charged", result };
   } catch (err) {

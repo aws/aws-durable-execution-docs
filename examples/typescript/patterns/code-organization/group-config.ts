@@ -1,7 +1,7 @@
 import { retryPresets, StepSemantics } from "@aws/durable-execution-sdk-js";
 
 const paymentStepConfig = {
-  semantics: StepSemantics.AtMostOncePerRetry,
+  semantics: StepSemantics.AtMostOnce,
   retryStrategy: () => ({ shouldRetry: false }),
 };
 

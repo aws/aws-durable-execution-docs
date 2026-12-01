@@ -10,7 +10,7 @@ await context.step(
   "charge-payment",
   async () => paymentService.charge(event.amount, event.cardToken),
   {
-    semantics: StepSemantics.AtMostOncePerRetry,
+    semantics: StepSemantics.AtMostOnce,
     retryStrategy: () => ({ shouldRetry: false }),
   },
 );
