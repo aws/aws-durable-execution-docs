@@ -1159,6 +1159,15 @@ once with `configureSerdes`.
     Not available. The single `ILambdaSerializer` you register at the host boundary is
     already applied to every durable operation result in the handler.
 
+### FileSystem serdes with callbacks
+
+A callback result comes from an external system, so the SDK only calls `deserialize` on it. It never calls `serialize` for a callback. See [CallbackConfig](#callbackconfig) and [Callbacks](../operations/callback.md).
+The external responder therefore has two ways to send the result. It can send the value inline as `{"data": "<JSON>"}`; `deserialize` parses the `data` field directly, so no file is involved. For a large value, it can write the value to a file on the shared filesystem and send a `{"file": "<path>"}` envelope. The SDK never writes that file for a callback, so the responder has to write it.
+
+The file path is the hard part. There is no field in `CallbackConfig` to tell the responder where to write the file, so the location has to be arranged outside the callback itself. The path in the envelope is also not the path the SDK reads: `deserialize` rebuilds the file path from the configured base path, the execution’s own ARN, and the operation’s entity ID, and reads that file. It does not read the `file` value out of the envelope. A `{"file": ...}` envelope therefore only works when the responder wrote the value to exactly the path the SDK rebuilds for that callback operation; otherwise deserialization fails because the file is not there.
+
+**Do not trust the file path in a callback envelope.** Before the fix linked below, `deserialize` read whatever path was in the `{"file": ...}` envelope, without checking that it belonged to this execution. A forged callback result such as `{"file": "<another execution's file>"}` could therefore read another execution's data. The JavaScript SDK fixed this in [aws-durable-execution-sdk-js#1219](https://github.com/aws/aws-durable-execution-sdk-js/pull/1219) by rebuilding the path instead of trusting the envelope. The same fix is tracked in the Python, Java, Go, and Rust SDKs: [aws-durable-execution-sdk-python#1006](https://github.com/aws/aws-durable-execution-sdk-python/issues/1006), [aws-durable-execution-sdk-java#936](https://github.com/aws/aws-durable-execution-sdk-java/issues/936), [aws-durable-execution-sdk-go#213](https://github.com/aws/aws-durable-execution-sdk-go/issues/213), and [aws-durable-execution-sdk-rust#243](https://github.com/aws/aws-durable-execution-sdk-rust/issues/243).
+
 ## Serialization errors
 
 When serialization or deserialization fails, each SDK raises or throws a specific
