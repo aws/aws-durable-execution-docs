@@ -19,8 +19,10 @@ The
 and Lambda function
 [Timeout](https://docs.aws.amazon.com/lambda/latest/api/API_CreateFunction.html#lambda-CreateFunction-request-Timeout)
 are different settings. The Lambda function timeout controls how long each individual
-invocation can run (maximum 15 minutes). The execution timeout controls the total
-elapsed time for the entire durable execution (maximum 1 year).
+invocation can run (maximum 30 minutes for event functions, or 90 minutes for event
+functions on Lambda Managed Instances with asynchronous and event source mapping
+invocations). The execution timeout controls the total elapsed time for the entire
+durable execution (maximum 1 year).
 
 ## Durable functions
 

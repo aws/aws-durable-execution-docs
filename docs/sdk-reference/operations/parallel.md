@@ -347,7 +347,8 @@ execute the same operation concurrently for each item in a collection.
     **Parameters:**
 
     - `maxConcurrency` (optional) Maximum branches running at once. Default: unlimited.
-    - `completionConfig` (optional) When to stop. Default: wait for all branches.
+    - `completionConfig` (optional) When to stop. Default: fail-fast. See
+        [CompletionConfig](#completionconfig).
     - `serdes` (optional) Custom `Serdes` for the `BatchResult`.
     - `itemSerdes` (optional) Custom `Serdes` for individual branch results.
     - `summaryGenerator` (optional) A function invoked when the serialized `BatchResult`
