@@ -340,7 +340,8 @@ Use map to apply the same operation to every item in a collection. Use
     - `maxConcurrency` (optional) Maximum items running at once. Default: unlimited.
     - `itemNamer` (optional) A function that returns a custom name for each item, used in
         logs and tests.
-    - `completionConfig` (optional) When to stop. Default: wait for all items.
+    - `completionConfig` (optional) When to stop. Default: fail-fast. See
+        [CompletionConfig](#completionconfig).
     - `serdes` (optional) Custom `Serdes` for the `BatchResult`.
     - `itemSerdes` (optional) Custom `Serdes` for individual item results.
     - `summaryGenerator` (optional) A function invoked when the serialized `BatchResult`
@@ -365,8 +366,8 @@ Use map to apply the same operation to every item in a collection. Use
     **Parameters:**
 
     - `max_concurrency` (optional) Maximum items running at once. Default: unlimited.
-    - `completion_config` (optional) When to stop. Default: `CompletionConfig()` (lenient,
-        all items run regardless of failures).
+    - `completion_config` (optional) When to stop. Default: `CompletionConfig()` (fail-fast,
+        any item failure completes the batch early).
     - `serdes` (optional) Custom `SerDes` for the `BatchResult`.
     - `item_serdes` (optional) Custom `SerDes` for individual item results.
     - `summary_generator` (optional) A callable invoked when the serialized `BatchResult`
