@@ -107,12 +107,12 @@ Each entry in `operations` describes one durable operation, with its `name`, `ty
 when you opt in, as described in [Content](exporter.md#content).
 
 Destinations that cannot filter an array element by name store an `operationsByName`
-map instead of the `operations` array. In TypeScript, Python, and Java, the exporters for
-CloudWatch Logs, Lambda logs, and DynamoDB use this shape. Each key is an operation name.
-Each value aggregates every occurrence of that name with `count`, `failedCount`,
-`minDurationMs`, `maxDurationMs`, `totalDurationMs`, `maxAttempt`, and the latest
-`type`, `subType`, and `status`. `result` and `error` appear only when the name ran once.
-A query can then reach an operation by a dot path, such as
+map instead of the `operations` array. In TypeScript, Python, Java, and Go, the
+exporters for CloudWatch Logs, Lambda logs, and DynamoDB use this shape. Each key is an
+operation name. Each value aggregates every occurrence of that name with `count`,
+`failedCount`, `minDurationMs`, `maxDurationMs`, `totalDurationMs`, `maxAttempt`, and the
+latest `type`, `subType`, and `status`. `result` and `error` appear only when the name
+ran once. A query can then reach an operation by a dot path, such as
 `operationsByName.charge-payment.failedCount`. The exporters for EventBridge, Data
 Firehose, SQS, OTLP, HTTP, and files accept an operations format option with the values
 `array`, `by-name`, or `both`.
@@ -145,18 +145,34 @@ Firehose, SQS, OTLP, HTTP, and files accept an operations format option with the
 
 === "Go"
 
-    The record type is `telemetry.Record`. Its field set differs from the other SDKs.
-    It uses `startTimestamp` and `endTimestamp` instead of `startTime` and `endTime`. It
-    has no `functionQualifier`, `region`, or `accountId`. It adds `invocationCount` and
-    `custom`. `input` and `output` are objects with a string `value` and a `truncated`
-    flag, and `error` holds `type`, `message`, and `stackTrace`. Timestamps use Go's
-    default `time.Time` format, which drops trailing zero fraction digits. So their
-    width varies, and text order does not always equal time order.
+    The record type is `telemetry.Record`. Its JSON keys are the ones shown above. The Go
+    fields `StartTimestamp` and `EndTimestamp` serialize as `startTime` and `endTime`.
 
-    The Go exporters for CloudWatch Logs, Lambda logs, and DynamoDB write the
-    `operations` array, not `operationsByName`. The DynamoDB item stores the whole record
-    as a JSON string in its `recordJson` attribute. Set the operations format with the
-    `OperationsFormat` field. Go has no OTLP exporter.
+    An error has `type` and `message`, not `name` and `message`. It never has `cause`.
+    The execution `error.type` is the Go type name of the error the handler returned,
+    without the package, such as `StepError`. Its `message` is the text of the error's
+    `Cause()` when the error has a `Cause() error` method, and the text of `Error()`
+    otherwise. An operation's `error.type` is the type the SDK checkpointed, or `Error`
+    when the checkpoint holds none. The plugin never sets `stackTrace`.
+
+    The `operations` array includes operations without a name and leaves out their `name`
+    key. `operationsByName` excludes them. `attempt` is the checkpointed attempt count, and
+    the key is absent when the checkpoint holds none. `Record` also has a `Custom` map,
+    serialized as `custom`. The plugin never sets it, so emitted records have no `custom`
+    key.
+
+    The exporters for CloudWatch Logs, Lambda logs, and DynamoDB have no operations format
+    option. They always write `operationsByName`. The DynamoDB exporter writes each
+    top-level key of the record as its own item attribute. By default, the partition key is
+    in `pk` and the sort key is in `sk`. `input`, `output`, and `operationsByName` are map
+    attributes when the value is an object, so a query can address a nested value by its
+    document path. The item has no `recordJson` attribute.
+
+    The exporters for EventBridge, Firehose, SQS, HTTP, and files take an
+    `OperationsFormat` field. Set it to `telemetry.OperationsFormatArray`,
+    `telemetry.OperationsFormatByName`, or `telemetry.OperationsFormatBoth`. The default is
+    the array. The S3, RDS, Redshift, and OpenSearch exporters write the `operations` array.
+    Go has no OTLP exporter.
 
 ## Explore records in an editor or desktop app
 

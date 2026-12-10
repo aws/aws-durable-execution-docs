@@ -54,5 +54,5 @@ func main() {
 		},
 	})
 
-	durable.Start(handler, durable.WithPlugins(plugin.Plugin()))
+	durable.Start(handler, durable.WithPlugins(plugin))
 }

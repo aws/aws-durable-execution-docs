@@ -63,9 +63,9 @@ exporter failure never fails the execution.
     go get github.com/aws/aws-durable-execution-sdk-go/telemetry
     ```
 
-    The exporter is a separate module from the SDK. Each AWS exporter takes a client
-    from the AWS SDK for Go v2, so add the matching service module, such as
-    `github.com/aws/aws-sdk-go-v2/service/s3`.
+    The exporter is a separate module from the SDK. It requires SDK v1.1.0 or later and
+    Go 1.24 or later. Each AWS exporter takes a client from the AWS SDK for Go v2, so add
+    the matching service module, such as `github.com/aws/aws-sdk-go-v2/service/s3`.
 
 ## Register the exporter
 
@@ -73,8 +73,8 @@ Create the plugin and register it in your handler configuration. With no configu
 the exporter uses `LambdaLogExporter`, which writes each record as one `INFO` log line to
 your function's own CloudWatch log group. Your function already has permission to write
 its own logs, so this needs no new infrastructure and no new IAM permission. In
-TypeScript, Python, and Java, this exporter writes the `operationsByName` map, not the
-`operations` array. With an application log level of `WARN` or higher, Lambda drops
+TypeScript, Python, Java, and Go, this exporter writes the `operationsByName` map, not
+the `operations` array. With an application log level of `WARN` or higher, Lambda drops
 these `INFO` lines, so no records arrive.
 
 === "TypeScript"
@@ -180,14 +180,17 @@ fields executionName, status, durationMs
 
     ```go
     func New(cfg Config) *TelemetryPlugin
-    func (p *TelemetryPlugin) Plugin() durable.Plugin
+    func (p *TelemetryPlugin) CreatePlugin(
+        ctx context.Context, info durable.InvocationHookInfo,
+    ) (*durable.Plugin, error)
     ```
 
     **Parameters:**
 
     - `cfg`: A `telemetry.Config`. Pass `telemetry.Config{}` to use every default.
 
-    **Returns:** A `*TelemetryPlugin`. Pass `Plugin()` to `durable.WithPlugins`.
+    **Returns:** A `*TelemetryPlugin`, which implements `durable.PluginFactory`. Pass it
+    to `durable.WithPlugins`. The handler calls `CreatePlugin` once for each invocation.
 
 ## Choose exporters
 
@@ -249,6 +252,10 @@ uses one store for analytics, one for lookup, and one for alerting:
     which takes an HTTP client in `Client`. The Go module has no
     `OTelExporter`. Its Aurora exporter is named `RDSExporter`. Use `NewFileExporter`
     and `NewHTTPExporter` to create the file and HTTP exporters.
+
+    The plugin sends a record to different exporters at the same time. It calls the
+    `Export` and `Flush` methods of one exporter value one at a time, so an exporter needs
+    no lock for state that only those two methods use.
 
 Each exporter has defaults that match the [MCP server](mcp.md) defaults. `S3Exporter`
 writes under the prefix `durable-execution-telemetry/` in Hive-style date partitions
@@ -436,13 +443,18 @@ the status from the output:
     --8<-- "examples/go/sdk-reference/observability/telemetry/redact-content.go"
     ```
 
-    `ContentConfig` uses flags and one `Redactor` function. The `Redactor` receives the
-    raw JSON string of the input and of the output, and returns the string to record.
-    `IncludeOperationResults`, `OperationFilter`, and `MaxContentLength` control
-    operation results, which operations appear, and the maximum content length. If
-    you set none of the `Include` flags, the plugin uses `DefaultContentConfig()`,
-    which includes operation results and ignores your `Redactor`. So set the flags
-    explicitly when you set a `Redactor`.
+    `ExcludeInput` and `ExcludeOutput` omit the execution input and output.
+    `InputTransform` and `OutputTransform` take the content decoded as JSON and return the
+    value to record. A struct arrives as a `map[string]any`, and a number arrives as a
+    `json.Number`. `Operations.Overrides` takes `OperationOverride` entries with an
+    `OperationName` and either `Exclude: true` or a `Result` transform. The plugin omits
+    operation results unless an override sets `Result`. A `Result` transform receives the
+    checkpointed result decoded as JSON, or the text as a `string` when it is not valid
+    JSON. It does not run your custom `Serdes`. `Operations.ExcludeErrors` omits operation
+    errors. The execution error is always recorded.
+
+    A transform that panics omits its field. Transforms can run at the same time for
+    different invocations, so they must be safe for concurrent use.
 
 ## Record size and truncation
 
@@ -464,6 +476,10 @@ record counts what it removed in `droppedCauses`, `droppedOperations`, `droppedI
 and `droppedOutput`. So you can always tell a trimmed record from a complete one.
 Content transforms run before truncation, so prefer them to bound input and output on
 purpose.
+
+A Go record has no error causes. So the Go plugin starts with operation results and sets
+no `droppedCauses`. Its `droppedInput` and `droppedOutput` are `true` when the plugin
+removed the input or the output.
 
 The default limits sit below each destination's hard limit, for example 256 KB for
 CloudWatch Logs and 400 KB for DynamoDB. The HTTP and file exporters have no default
@@ -524,8 +540,10 @@ trimmed copy when a record is larger.
     }
     ```
 
-    Implement `Flusher` to receive `Flush(ctx context.Context) error`, and
-    `SizeLimiter` to set `MaxRecordSizeBytes() int`.
+    Implement `Flusher` to receive `Flush() error`. Implement `SizeLimiter` to set
+    `MaxRecordSizeBytes() int`. Implement `RenderingSizeLimiter` when `Export` sends a form
+    other than the plain JSON of the record. It adds `Render(Record) ([]byte, error)`, and
+    the plugin measures the record size on that output.
 
 ## Executions that end outside your function
 
