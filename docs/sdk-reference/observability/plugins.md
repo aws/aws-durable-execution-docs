@@ -39,8 +39,8 @@ The following example plugin shows how to implement every available hook.
     and the SDK skips a nil field. A `durable.PluginFactory` returns a plugin for each
     invocation, and `durable.PluginFactoryFunc` adapts a function to a factory. Build
     `durable.Plugin` and every hook info struct with keyed fields, because a minor
-    release can add fields. A hook returns no error. The SDK recovers a panic in a
-    notification hook and discards it without logging it. A factory that returns
+    release can add fields. A notification hook returns no error. The SDK recovers a
+    panic in a notification hook and discards it without logging it. A factory that returns
     `nil, nil` skips the invocation. The SDK logs and skips a factory that returns an
     error or panics. The plugin's `EnrichLogContext` adds a `service` field to log
     records, which [Logging from a plugin](#logging-from-a-plugin) describes.
@@ -226,10 +226,10 @@ finishes, on that operation's thread.
     ```
 
     `OnOperationAttemptStart` and `OnOperationAttemptEnd` fire around each live
-    attempt of a `Step` body and of a `WaitForCondition` check. Child context
-    functions are instrumented through `WrapChildContextFn`, which
-    [Wrap hooks](#wrap-hooks) describes. Attempts are numbered from 1 and continue
-    across invocations. `info.Outcome` is `durable.PluginAttemptSucceeded` or
+    attempt of a `Step` body and of a `WaitForCondition` check. To instrument
+    child context functions, use `WrapChildContextFn`, which
+    [Wrap hooks](#wrap-hooks) describes. The SDK numbers attempts from 1 and continues
+    the count across invocations. `info.Outcome` is `durable.PluginAttemptSucceeded` or
     `durable.PluginAttemptFailed`. A failed attempt fires its end hook before the SDK
     decides whether to retry. A replayed operation fires no attempt hook.
 
@@ -279,8 +279,8 @@ snapshot of all operations.
 
     `info.UpdatedOperations` is never empty. `info.Operations` holds every known
     operation, the root execution included. Both are
-    `map[string]durable.OperationHookInfo` keyed by operation ID. The SDK queues the reports, and one goroutine dispatches
-    them one at a time in arrival order. A slow hook delays later reports and the end
+    `map[string]durable.OperationHookInfo` keyed by operation ID. The SDK queues the
+    reports, and one goroutine dispatches them one at a time in arrival order. A slow hook delays later reports and the end
     of the invocation, and never delays a checkpoint. Changes that happened between
     invocations are in `InvocationHookInfo.UpdatedOperations`, not in this hook.
 
@@ -397,8 +397,8 @@ execution carry extra context.
     record written through `Context.Logger()` or `StepContext.Logger()`. The SDK
     calls it for each emitted record, and not for a record that replay suppression
     drops. An SDK field such as `requestId` or `operationId` takes precedence over a
-    plugin field with the same key. The plugin field is dropped. With several plugins,
-    a later registered plugin wins on a shared key. A panic in the hook contributes
+    plugin field with the same key, and the SDK drops the plugin field. With several
+    plugins, a later registered plugin wins on a shared key. A panic in the hook contributes
     no fields. The hook can run concurrently with any other hook, so it must be safe
     for concurrent use. See [Logging](logging.md) for more about the SDK logger.
 
