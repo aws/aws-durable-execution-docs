@@ -5,8 +5,7 @@ calls plugin hooks at invocation, operation, and user-function boundaries, so
 you can integrate external tooling, such as observability platforms, without
 changing your handler logic. For example, you can use a plugin to emit a metric
 or trace span each time an operation runs. Errors thrown by a plugin are caught
-and never affect the execution outcome. The SDK logs each error, except a panic
-in a Go hook, which the SDK discards.
+and never affect the execution outcome.
 
 ## Define a plugin
 
