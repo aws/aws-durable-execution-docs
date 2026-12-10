@@ -22,7 +22,7 @@ type paymentResult struct {
 func handler(ctx durable.Context, event paymentEvent) (paymentResult, error) {
 	r, err := durable.Step(ctx, "charge-payment", func(_ durable.StepContext) (receipt, error) {
 		return chargePayment(event.Amount), nil
-	}, durable.WithSemantics(durable.AtMostOncePerRetry))
+	}, durable.WithSemantics(durable.AtMostOnce))
 	if err != nil {
 		var interrupted *durable.StepInterruptedError
 		if errors.As(err, &interrupted) {

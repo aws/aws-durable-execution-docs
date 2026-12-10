@@ -138,7 +138,7 @@ The step will checkpoint the last error after exhausting all retry attempts.
     strategy stops. Its `Err` field is a stand-in rebuilt from `ErrorType` and
     `Message`, the same on the first run and on replay. So match on `ErrorType`,
     not with `errors.As` against the body's own error type. An interrupted
-    `AtMostOncePerRetry` step that the retry strategy stops returns a
+    `AtMostOnce` step that the retry strategy stops returns a
     `*durable.StepError` whose `ErrorType` is `"StepInterruptedError"`.
     `errors.As` reaches a `*durable.StepInterruptedError` through it. A result
     the serializer cannot convert fails the step at once, without a retry. The
@@ -290,8 +290,10 @@ The step will checkpoint the last error after exhausting all retry attempts.
         6 attempts in total, with a 5-second first delay that doubles on each retry up
         to 60 seconds, and full jitter. So a step retries unless you pass
         `durable.NoRetry()`. See [Retry strategies](../error-handling/retries.md).
-    - `WithSemantics` (optional) `durable.AtLeastOncePerRetry` (default) or
-        `durable.AtMostOncePerRetry`.
+    - `WithSemantics` (optional) `durable.AtLeastOnce`, `durable.AtMostOnce`, or
+        `durable.AtLeastOnceAsync` (experimental). The default is the
+        `durable.WithDefaultStepSemantics` value of the handler, which defaults to
+        `durable.AtLeastOnce`. See [StepSemantics](#stepsemantics).
     - `WithStepSerdes` (optional) A custom `Serdes` for the step result. The default is
         the handler-level serializer, which is JSON unless you set `durable.WithSerdes`
         or call `durable.ConfigureSerdes`. See
@@ -550,21 +552,41 @@ The step will checkpoint the last error after exhausting all retry attempts.
     type StepSemantics int
 
     const (
-        AtLeastOncePerRetry StepSemantics = iota
-        AtMostOncePerRetry
+        AtLeastOnce StepSemantics = iota
+        AtMostOnce
+        AtLeastOnceAsync // experimental
+    )
+
+    const (
+        AtLeastOncePerRetry = AtLeastOnce // deprecated
+        AtMostOncePerRetry  = AtMostOnce  // deprecated
     )
     ```
 
-    - `AtLeastOncePerRetry` (default) Re-executes a step whose previous
+    - `AtLeastOnce` (default) Re-executes a step whose previous
         invocation was interrupted before it recorded an outcome. Safe for
         idempotent operations.
-    - `AtMostOncePerRetry` Never re-executes an interrupted attempt. The SDK
+    - `AtMostOnce` Never re-executes an interrupted attempt. The SDK
         passes a `*durable.StepInterruptedError` to the retry strategy as the
         failed attempt's error, so the interruption consumes one attempt. If the
         strategy retries, the next attempt runs the step body after the retry
         delay. If the strategy stops, `Step` returns a `*durable.StepError`
         whose `ErrorType` is `"StepInterruptedError"`. Use for operations with
         side effects.
+    - `AtLeastOnceAsync` (experimental) Works like `AtLeastOnce`, but the step
+        returns its result without waiting for its SUCCEED checkpoint. So the step
+        has lower latency. The SDK still waits for the RETRY and FAIL checkpoints.
+        The SDK queues the SUCCEED checkpoint and sends every queued checkpoint, in
+        order, before the invocation reports a result or an error. If the invocation
+        ends before the SDK saves the result, the step and the code after it run
+        again on replay, and the step can return a different value. So do not use
+        this value for a step whose result becomes an idempotency key, a client
+        token, or another identifier for a later step. This value may change or be
+        removed in a future release.
+
+    `AtLeastOncePerRetry` and `AtMostOncePerRetry` are deprecated aliases of
+    `AtLeastOnce` and `AtMostOnce`. They have the same values, so existing code keeps
+    working.
 
 === "Rust"
 
@@ -832,6 +854,16 @@ Configure step behavior using `StepConfig`:
 
     ```go
     --8<-- "examples/go/operations/steps/process-data.go"
+    ```
+
+    To set the semantics of every step that does not set its own, pass
+    `durable.WithDefaultStepSemantics` to `durable.Start`. It applies in every
+    context, including child contexts and the items of `Map` and `Parallel`. It
+    applies to the submitter step of `WaitForCallback` too. A step's own
+    `durable.WithSemantics` wins. The default is `durable.AtLeastOnce`.
+
+    ```go
+    durable.Start(handler, durable.WithDefaultStepSemantics(durable.AtLeastOnceAsync))
     ```
 
 === "Rust"

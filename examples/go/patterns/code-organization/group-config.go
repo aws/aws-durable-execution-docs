@@ -28,7 +28,7 @@ func fetchUser(id string) (User, error) { return User{ID: id, Name: "user-" + id
 func handler(ctx durable.Context, order Order) (string, error) {
 	// A side-effecting call runs at most once and never retries.
 	paymentOpts := []durable.StepOption{
-		durable.WithSemantics(durable.AtMostOncePerRetry),
+		durable.WithSemantics(durable.AtMostOnce),
 		durable.WithRetry(durable.NoRetry()),
 	}
 	// An idempotent read retries with the default exponential backoff.

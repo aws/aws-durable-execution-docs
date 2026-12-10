@@ -469,7 +469,7 @@ succeeded before deciding how to proceed.
 
 === "Go"
 
-    Use `durable.WithSemantics(durable.AtMostOncePerRetry)` for a step with side effects
+    Use `durable.WithSemantics(durable.AtMostOnce)` for a step with side effects
     that shouldn't run more than once. The SDK counts an interrupted attempt as a failed
     attempt, so the step's retry strategy decides whether a new attempt runs. When no
     retry remains, the step returns a `*StepError` whose `ErrorType` is

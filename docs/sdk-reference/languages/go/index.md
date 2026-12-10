@@ -209,6 +209,19 @@ Install your own `slog.Handler` with `durable.WithLogHandler`. See
 default. See [Serialization](../../state/serialization.md) for `durable.WithSerdes`,
 `durable.WithCallbackSerdes`, and the other options.
 
+## Plugins
+
+A plugin is a `durable.Plugin` struct whose optional function fields observe
+invocations, operations, attempts, and checkpoint changes. Other fields wrap the
+invocation, attempts, and child contexts, and add fields to log records. A
+`durable.PluginFactory` returns a plugin for each invocation, and
+`durable.PluginFactoryFunc` adapts a function to a factory.
+`durable.WithPlugins` registers factories. Build `durable.Plugin` and the hook
+info structs with keyed fields. See [Plugins](../../observability/plugins.md) for
+the hook order and the wrap hooks. See the
+[Durable Execution Telemetry Exporter](../../observability/telemetry/exporter.md)
+for a ready-made plugin.
+
 ## Source and reference
 
 The source and the SDK README are in

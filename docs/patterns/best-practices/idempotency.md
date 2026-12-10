@@ -66,12 +66,13 @@ end-to-end, combine at-most-once with a no-retry strategy.
 
 === "Go"
 
-    `durable.AtLeastOncePerRetry` is the default. When an attempt was interrupted, the
-    body runs again under `AtLeastOncePerRetry`. Under `AtMostOncePerRetry`, the retry
+    `durable.AtLeastOnce` is the default. When an attempt was interrupted, the
+    body runs again under `AtLeastOnce`. Under `AtMostOnce`, the retry
     strategy receives a `*durable.StepInterruptedError`, and when the strategy does not
     retry, the step returns a `*durable.StepError`. For a call that must run at most
-    once end to end, combine `durable.WithSemantics(durable.AtMostOncePerRetry)` with
-    `durable.WithRetry(durable.NoRetry())`.
+    once end to end, combine `durable.WithSemantics(durable.AtMostOnce)` with
+    `durable.WithRetry(durable.NoRetry())`. `AtLeastOncePerRetry` and
+    `AtMostOncePerRetry` remain as deprecated aliases.
 
     ```go
     --8<-- "examples/go/patterns/idempotency/choose-semantics.go"
