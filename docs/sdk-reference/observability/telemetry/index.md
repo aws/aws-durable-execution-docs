@@ -10,7 +10,7 @@ input, output, error, and every step, wait, callback, and invoke the execution r
 Two components produce and read these records. The
 [Durable Execution Telemetry Exporter](exporter.md) is a plugin for the Durable
 Execution SDK. It builds a record inside your function and sends it to a destination you
-choose, such as Amazon S3, Amazon DynamoDB, or your function's own CloudWatch log group.
+choose, such as Amazon S3, Amazon DynamoDB, Elasticsearch, or your function's own CloudWatch log group.
 The [Durable Execution Telemetry MCP server](mcp.md) lets an AI agent query the records
 in that destination, read-only, through the Model Context Protocol (MCP).
 
