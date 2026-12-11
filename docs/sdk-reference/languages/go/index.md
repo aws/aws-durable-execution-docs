@@ -218,7 +218,7 @@ invocation, attempts, and child contexts, and add fields to log records. A
 `durable.PluginFactoryFunc` adapts a function to a factory.
 `durable.WithPlugins` registers factories. Build `durable.Plugin` and the hook
 info structs with keyed fields. See [Plugins](../../observability/plugins.md) for
-the hook order and the wrap hooks. See the
+an example of each hook. See the
 [Durable Execution Telemetry Exporter](../../observability/telemetry/exporter.md)
 for a ready-made plugin.
 
