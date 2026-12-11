@@ -76,9 +76,9 @@ exporter failure never fails the execution.
     The exporter requires Rust 1.94.1 or later and `aws-durable-execution-sdk` 1.1 or
     later. No Cargo feature is on by default. `LambdaLogExporter` needs no feature. Every
     other exporter is behind its own feature, and the feature brings in that exporter's
-    dependencies. The features are `aurora`, `cloudwatch-logs`, `dynamodb`, `eventbridge`,
-    `file`, `firehose`, `http`, `opensearch`, `otel`, `redshift`, `s3`, and `sqs`. Enable
-    the ones you use:
+    dependencies. The features for the exporters on this page are `aurora`,
+    `cloudwatch-logs`, `dynamodb`, `eventbridge`, `file`, `firehose`, `http`,
+    `opensearch`, `otel`, `redshift`, `s3`, and `sqs`. Enable the ones you use:
 
     ```bash
     cargo add aws-durable-execution-sdk-telemetry-exporter --features s3,dynamodb,eventbridge
@@ -321,8 +321,7 @@ uses one store for analytics, one for lookup, and one for alerting:
 
     Each exporter has a builder that takes its destination, such as a bucket name or a
     table name. `EventBridgeExporter::builder()` takes no argument. The `build` method of
-    every exporter builder returns a `Result`, so use `?`. It returns an error only when
-    the configuration alone shows that every export would fail. It makes no network call.
+    every exporter builder returns a `Result`, so use `?`. It makes no network call.
 
     An AWS exporter creates its client on first use, from the default credential and region
     chain. Call `region` on the builder to override the region. Call `client` to pass an
@@ -474,8 +473,7 @@ invocation that emitted it.
     Set `OperationDetail` to `telemetry.OperationDetailTopLevel` or
     `telemetry.OperationDetailFullTree`.
 
-    The Go SDK reports operations at every depth to plugins by default. So a `full-tree`
-    record keeps the children of finished child contexts after a resume. To limit the
+    The Go SDK reports operations at every depth to plugins by default. To limit the
     depth, pass `durable.WithPluginChildOperationsDepth` to `durable.Start`. A depth of
     `0` reports only the operations of the handler's context, and `1` also reports their
     direct children.
