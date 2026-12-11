@@ -36,14 +36,9 @@ The following example plugin shows how to implement every available hook.
 === "Go"
 
     A plugin is a `durable.Plugin` struct. Each hook is an optional function field,
-    and the SDK skips a nil field. A `durable.PluginFactory` returns a plugin for each
-    invocation, and `durable.PluginFactoryFunc` adapts a function to a factory. Build
-    `durable.Plugin` and every hook info struct with keyed fields, because a minor
-    release can add fields. A notification hook returns no error. The SDK recovers a
-    panic in a notification hook and discards it without logging it. A factory that returns
-    `nil, nil` skips the invocation. The SDK logs and skips a factory that returns an
-    error or panics. The plugin's `EnrichLogContext` adds a `service` field to log
-    records, which [Logging from a plugin](#logging-from-a-plugin) describes.
+    and the SDK skips a nil field. See the
+    [`durable.Plugin`](https://pkg.go.dev/github.com/aws/aws-durable-execution-sdk-go/durable#Plugin)
+    reference for the contract of each hook.
 
     ```go
     --8<-- "examples/go/sdk-reference/plugins/complete-plugin.go"
@@ -99,15 +94,6 @@ whether this is the execution's first invocation or a replay.
     --8<-- "examples/go/sdk-reference/plugins/invocation-hooks.go"
     ```
 
-    `OnInvocationStart` runs before the handler. `OnInvocationEnd` runs once per
-    invocation, after the SDK decides the outcome and dispatches the queued
-    checkpoint-change reports. `info.Status` is a `durable.PluginInvocationStatus`:
-    `PluginInvocationSucceeded`, `PluginInvocationFailed`, `PluginInvocationPending`,
-    or `PluginInvocationRetrying`. Their string values are `SUCCEEDED`, `FAILED`,
-    `PENDING`, and `RETRYING`. A later release can add statuses, so handle an unknown
-    value. A goroutine that the handler started and did not await can reach a hook
-    before or after `OnInvocationEnd`, or not at all.
-
 === "Rust"
 
     ```rust
@@ -152,19 +138,8 @@ or reaches a terminal status.
     --8<-- "examples/go/sdk-reference/plugins/operation-hooks.go"
     ```
 
-    `info.IsReplay` is `false` for an operation that starts live. It is `true` when
-    the invocation re-enters an operation that is not yet settled. `info.Status` is a
-    `durable.PluginOperationStatus`. The end hook reports `PluginOperationSucceeded`,
-    `PluginOperationFailed`, `PluginOperationTimedOut`, `PluginOperationStopped`, or
-    `PluginOperationCancelled`. The SDK fires at most one start and one end hook for an
-    operation in an invocation. An operation replayed from a terminal checkpoint fires
-    no start hook, and fires an end hook only when its outcome is new to the
-    invocation. An end hook can repeat after an invocation fails and the service
-    retries it, so deduplicate on `info.ID`. A child context created with
-    `WithChildVirtual` writes no checkpoint, so its start hook reports `IsReplay` as
-    `true` in each invocation that replays it. Operations deeper than
-    `durable.WithPluginChildOperationsDepth` fire no operation hook. These hooks run
-    synchronously, so a slow hook delays the execution.
+    `info.IsReplay` is `true` when the invocation re-enters an operation that an
+    earlier invocation started.
 
 === "Rust"
 
@@ -197,9 +172,8 @@ finishes, on that operation's thread.
     ```
 
     These hooks fire around each step or wait-for-condition attempt. Child
-    context functions are instrumented through `wrapChildContextFn`, a
-    TypeScript-only hook described in
-    [Wrap hooks](#wrap-hooks).
+    context functions are instrumented through `wrapChildContextFn`, a hook
+    described in [Wrap hooks](#wrap-hooks).
 
 === "Python"
 
@@ -225,13 +199,9 @@ finishes, on that operation's thread.
     --8<-- "examples/go/sdk-reference/plugins/user-function-hooks.go"
     ```
 
-    `OnOperationAttemptStart` and `OnOperationAttemptEnd` fire around each live
-    attempt of a `Step` body and of a `WaitForCondition` check. To instrument
-    child context functions, use `WrapChildContextFn`, which
-    [Wrap hooks](#wrap-hooks) describes. The SDK numbers attempts from 1 and continues
-    the count across invocations. `info.Outcome` is `durable.PluginAttemptSucceeded` or
-    `durable.PluginAttemptFailed`. A failed attempt fires its end hook before the SDK
-    decides whether to retry. A replayed operation fires no attempt hook.
+    These hooks fire around each live attempt of a `Step` body and of a
+    `WaitForCondition` check. To instrument child context functions, use
+    `WrapChildContextFn`, which [Wrap hooks](#wrap-hooks) describes.
 
 === "Rust"
 
@@ -277,13 +247,6 @@ snapshot of all operations.
     --8<-- "examples/go/sdk-reference/plugins/checkpoint-change-hook.go"
     ```
 
-    `info.UpdatedOperations` is never empty. `info.Operations` holds every known
-    operation, the root execution included. Both are
-    `map[string]durable.OperationHookInfo` keyed by operation ID. The SDK queues the
-    reports, and one goroutine dispatches them one at a time in arrival order. A slow hook delays later reports and the end
-    of the invocation, and never delays a checkpoint. Changes that happened between
-    invocations are in `InvocationHookInfo.UpdatedOperations`, not in this hook.
-
 === "Rust"
 
     ```rust
@@ -327,14 +290,9 @@ plugins that you register the same way.
 === "Go"
 
     `durable.WithPlugins` takes `durable.PluginFactory` values. The SDK calls each
-    factory once per invocation before any hook runs, so each invocation gets its own
-    plugin. Keep per-invocation state in the hook closures. Register the factory from
-    [Define a plugin](#define-a-plugin) the same way. A factory can also implement
-    `durable.RegisteredPluginFactory` to declare a name and exclusive groups in a
-    `durable.PluginRegistration`. `durable.Start` panics when two factories share an
-    exclusive group. With several plugins, the notification hooks of each plugin run
-    on separate goroutines with no order among plugins. The wrap hooks compose in
-    registration order, and the first registered plugin is outermost.
+    factory once per invocation, so each invocation gets its own plugin. With several
+    plugins, the `On*` hooks of each plugin run concurrently, with no order among
+    plugins.
 
     ```go
     --8<-- "examples/go/sdk-reference/plugins/use-plugin.go"
@@ -394,13 +352,8 @@ execution carry extra context.
 === "Go"
 
     `EnrichLogContext` returns a `map[string]any` that the SDK merges into each
-    record written through `Context.Logger()` or `StepContext.Logger()`. The SDK
-    calls it for each emitted record, and not for a record that replay suppression
-    drops. An SDK field such as `requestId` or `operationId` takes precedence over a
-    plugin field with the same key, and the SDK drops the plugin field. With several
-    plugins, a later registered plugin wins on a shared key. A panic in the hook contributes
-    no fields. The hook can run concurrently with any other hook, so it must be safe
-    for concurrent use. See [Logging](logging.md) for more about the SDK logger.
+    record written through `Context.Logger()` or `StepContext.Logger()`. See
+    [Logging](logging.md) for more about the SDK logger.
 
     ```go
     --8<-- "examples/go/sdk-reference/plugins/log-enrichment-hook.go"
@@ -447,19 +400,8 @@ This hook surrounds the entire handler and every operation it runs.
 
 === "Go"
 
-    `WrapInvocation` runs after `OnInvocationStart` and surrounds the handler.
-
-    `fn` is `func(ctx context.Context) (any, error)`. Call it once, and return its
-    result and error unchanged. A replaced error breaks suspension and replay. The
-    context you pass to `fn` becomes the parent of the context that the handler
-    receives, so values you attach to it are readable in the handler, in every
-    operation, and in nested hooks. Pass `nil` to pass the context you received. The
-    SDK keeps the cancellation and deadline of its own context, and cancels the
-    merged context when `fn` returns, so do not keep using it. The SDK runs the
-    wrapped work at most once, and a second call to `fn` returns the first result.
-    If the hook panics before it calls `fn`, the SDK runs `fn` once with the context
-    it received. If the hook panics after `fn` returns, the SDK uses the result of
-    `fn`.
+    Call `fn` once, and return its result and error unchanged. The context you pass
+    to `fn` becomes the parent of the context that the handler receives.
 
     ```go
     --8<-- "examples/go/sdk-reference/plugins/wrap-invocation.go"
@@ -490,17 +432,6 @@ This hook surrounds a single child context function.
 
 === "Go"
 
-    `WrapChildContextFn` surrounds the body of `RunInChildContext`,
-    `RunInChildContextAsync`, and `Go`, including a child created with
-    `WithChildVirtual`. It runs after `OnOperationStart` and before `OnOperationEnd`.
-    A child context replayed from a terminal checkpoint does not fire it. `Map` and
-    `Parallel` items and `WaitForCallback` do not fire it. Its info has `IsReplay` set
-    to `true` when the SDK re-enters the child or replays a virtual child.
-
-    `fn` follows the same contract as in [Wrap invocation](#wrap-invocation). The
-    context you pass to `fn` becomes the parent of the context that the child
-    function receives.
-
     ```go
     --8<-- "examples/go/sdk-reference/plugins/wrap-child-context.go"
     ```
@@ -530,14 +461,6 @@ for each retry.
     ```
 
 === "Go"
-
-    `WrapOperationAttemptFn` surrounds the body of a `Step` and the check of a
-    `WaitForCondition`, on each live attempt. It runs between `OnOperationAttemptStart`
-    and `OnOperationAttemptEnd`.
-
-    `fn` follows the same contract as in [Wrap invocation](#wrap-invocation). The
-    context you pass to `fn` becomes the parent of the context that the
-    `durable.StepContext` receives.
 
     ```go
     --8<-- "examples/go/sdk-reference/plugins/wrap-operation-attempt.go"
