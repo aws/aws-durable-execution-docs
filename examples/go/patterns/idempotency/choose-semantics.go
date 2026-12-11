@@ -35,7 +35,7 @@ func handler(ctx durable.Context, event Event) (string, error) {
 	// At-most-once with retries disabled: the charge runs once end to end.
 	if _, err := durable.Step(ctx, "charge-payment", func(durable.StepContext) (Receipt, error) {
 		return chargePayment(event.Amount, event.CardToken)
-	}, durable.WithSemantics(durable.AtMostOncePerRetry), durable.WithRetry(durable.NoRetry())); err != nil {
+	}, durable.WithSemantics(durable.AtMostOnce), durable.WithRetry(durable.NoRetry())); err != nil {
 		return "", err
 	}
 

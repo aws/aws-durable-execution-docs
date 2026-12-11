@@ -22,7 +22,7 @@ func handler(ctx durable.Context, event DataEvent) (Processed, error) {
 			return processData(event.Data)
 		},
 		durable.WithRetry(retry),
-		durable.WithSemantics(durable.AtLeastOncePerRetry),
+		durable.WithSemantics(durable.AtLeastOnce),
 	)
 }
 

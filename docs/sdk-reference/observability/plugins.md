@@ -5,15 +5,7 @@ calls plugin hooks at invocation, operation, and user-function boundaries, so
 you can integrate external tooling, such as observability platforms, without
 changing your handler logic. For example, you can use a plugin to emit a metric
 or trace span each time an operation runs. Errors thrown by a plugin are caught
-and logged, and never affect the execution outcome.
-
-!!! note "Go support"
-
-    The Go SDK has a plugin API, and it is experimental. For the reference, see
-    the Go package documentation for
-    [`durable.Plugin`](https://pkg.go.dev/github.com/aws/aws-durable-execution-sdk-go/durable#Plugin)
-    and
-    [`durable.WithPlugins`](https://pkg.go.dev/github.com/aws/aws-durable-execution-sdk-go/durable#WithPlugins).
+and never affect the execution outcome.
 
 ## Define a plugin
 
@@ -39,6 +31,17 @@ The following example plugin shows how to implement every available hook.
 
     ```java
     --8<-- "examples/java/sdk-reference/plugins/complete-plugin.java"
+    ```
+
+=== "Go"
+
+    A plugin is a `durable.Plugin` struct. Each hook is an optional function field,
+    and the SDK skips a nil field. See the
+    [`durable.Plugin`](https://pkg.go.dev/github.com/aws/aws-durable-execution-sdk-go/durable#Plugin)
+    reference for the contract of each hook.
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/complete-plugin.go"
     ```
 
 === "Rust"
@@ -85,6 +88,12 @@ whether this is the execution's first invocation or a replay.
     --8<-- "examples/java/sdk-reference/plugins/invocation-hooks.java"
     ```
 
+=== "Go"
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/invocation-hooks.go"
+    ```
+
 === "Rust"
 
     ```rust
@@ -123,6 +132,15 @@ or reaches a terminal status.
     --8<-- "examples/java/sdk-reference/plugins/operation-hooks.java"
     ```
 
+=== "Go"
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/operation-hooks.go"
+    ```
+
+    `info.IsReplay` is `true` when the invocation re-enters an operation that an
+    earlier invocation started.
+
 === "Rust"
 
     ```rust
@@ -154,9 +172,8 @@ finishes, on that operation's thread.
     ```
 
     These hooks fire around each step or wait-for-condition attempt. Child
-    context functions are instrumented through `wrapChildContextFn`, a
-    TypeScript-only hook described in
-    [Wrap hooks](#wrap-hooks).
+    context functions are instrumented through `wrapChildContextFn`, a hook
+    described in [Wrap hooks](#wrap-hooks).
 
 === "Python"
 
@@ -175,6 +192,16 @@ finishes, on that operation's thread.
 
     These hooks fire around step attempts, child context functions, and
     wait-for-condition checks.
+
+=== "Go"
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/user-function-hooks.go"
+    ```
+
+    These hooks fire around each live attempt of a `Step` body and of a
+    `WaitForCondition` check. To instrument child context functions, use
+    `WrapChildContextFn`, which [Wrap hooks](#wrap-hooks) describes.
 
 === "Rust"
 
@@ -214,6 +241,12 @@ snapshot of all operations.
     --8<-- "examples/java/sdk-reference/plugins/checkpoint-change-hook.java"
     ```
 
+=== "Go"
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/checkpoint-change-hook.go"
+    ```
+
 === "Rust"
 
     ```rust
@@ -226,9 +259,9 @@ snapshot of all operations.
 
 ## Use a plugin
 
-Provide plugins in the durable handler configuration. The SDK calls each plugin
-in the order you provide. The [OpenTelemetry](opentelemetry.md) plugins and the
-[Durable Execution Telemetry Exporter](telemetry/exporter.md) are ready-made
+Provide plugins in the durable handler configuration. The SDK registers the
+plugins in the order you provide. The [OpenTelemetry](opentelemetry.md) plugins
+and the [Durable Execution Telemetry Exporter](telemetry/exporter.md) are ready-made
 plugins that you register the same way.
 
 === "TypeScript"
@@ -252,6 +285,17 @@ plugins that you register the same way.
 
     ```java
     --8<-- "examples/java/sdk-reference/plugins/use-plugin.java"
+    ```
+
+=== "Go"
+
+    `durable.WithPlugins` takes `durable.PluginFactory` values. The SDK calls each
+    factory once per invocation, so each invocation gets its own plugin. With several
+    plugins, the `On*` hooks of each plugin run concurrently, with no order among
+    plugins.
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/use-plugin.go"
     ```
 
 === "Rust"
@@ -305,6 +349,16 @@ execution carry extra context.
     --8<-- "examples/java/sdk-reference/plugins/log-enrichment.java"
     ```
 
+=== "Go"
+
+    `EnrichLogContext` returns a `map[string]any` that the SDK merges into each
+    record written through `Context.Logger()` or `StepContext.Logger()`. See
+    [Logging](logging.md) for more about the SDK logger.
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/log-enrichment-hook.go"
+    ```
+
 === "Rust"
 
     A plugin enters a `tracing` span that carries its fields around `next()` in
@@ -344,6 +398,15 @@ This hook surrounds the entire handler and every operation it runs.
     --8<-- "examples/typescript/sdk-reference/plugins/wrap-invocation.ts"
     ```
 
+=== "Go"
+
+    Call `fn` once, and return its result and error unchanged. The context you pass
+    to `fn` becomes the parent of the context that the handler receives.
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/wrap-invocation.go"
+    ```
+
 === "Rust"
 
     `wrap_invocation` runs around each poll of the invocation, so keep it cheap and do
@@ -365,6 +428,12 @@ This hook surrounds a single child context function.
 
     ```typescript
     --8<-- "examples/typescript/sdk-reference/plugins/wrap-child-context.ts"
+    ```
+
+=== "Go"
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/wrap-child-context.go"
     ```
 
 === "Rust"
@@ -389,6 +458,12 @@ for each retry.
 
     ```typescript
     --8<-- "examples/typescript/sdk-reference/plugins/wrap-operation-attempt.ts"
+    ```
+
+=== "Go"
+
+    ```go
+    --8<-- "examples/go/sdk-reference/plugins/wrap-operation-attempt.go"
     ```
 
 === "Rust"
