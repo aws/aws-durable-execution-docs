@@ -26,5 +26,5 @@ func handler(ctx durable.Context, event map[string]string) (string, error) {
 
 func main() {
 	plugin := telemetry.New(telemetry.Config{})
-	durable.Start(handler, durable.WithPlugins(plugin.Plugin()))
+	durable.Start(handler, durable.WithPlugins(plugin))
 }

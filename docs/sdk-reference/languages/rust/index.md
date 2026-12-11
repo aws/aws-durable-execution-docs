@@ -299,7 +299,9 @@ registers the factory. `durable::OptionsBuilder::build` rejects two factories wh
 `exclusive_group()` values are the same nonempty string. Hooks observe invocations,
 operations, attempts, checkpoint changes, and user functions. A synchronous hook can
 return asynchronous `durable::plugin::HookWork`. See
-[Plugins](../../observability/plugins.md) for the hook order and the wrap hooks.
+[Plugins](../../observability/plugins.md) for the hook order and the wrap hooks. The
+[Durable Execution Telemetry Exporter](../../observability/telemetry/exporter.md) is a
+ready-made plugin in the `aws-durable-execution-sdk-telemetry-exporter` crate.
 
 ## Serialization
 
