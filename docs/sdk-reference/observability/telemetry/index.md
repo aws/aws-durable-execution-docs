@@ -60,8 +60,9 @@ a TypeScript, Python, or Java record is a JSON string inside the log line, so fi
 the text instead, as shown in
 [Register the exporter](exporter.md#register-the-exporter). `status` is `RUNNING`,
 `SUCCEEDED`, or `FAILED`. A suspended or retrying execution reports `RUNNING`. `endTime`
-and `durationMs` appear once the execution finishes. In `on-change` mode, TypeScript and
-Java also set them on the `RUNNING` record they send at the end of each invocation.
+and `durationMs` appear once the execution finishes. In `on-change` mode, TypeScript,
+Java, and Rust also set them on the `RUNNING` record they send at the end of each
+invocation.
 
 Every timestamp in a record has the format `YYYY-MM-DDTHH:MM:SS.sssZ`. This covers
 `emittedAt`, `startTime`, `endTime`, and each operation's `startTime` and `endTime`. The
@@ -107,8 +108,8 @@ Each entry in `operations` describes one durable operation, with its `name`, `ty
 when you opt in, as described in [Content](exporter.md#content).
 
 Destinations that cannot filter an array element by name store an `operationsByName`
-map instead of the `operations` array. In TypeScript, Python, Java, and Go, the
-exporters for CloudWatch Logs, Lambda logs, and DynamoDB use this shape. Each key is an
+map instead of the `operations` array. In TypeScript, Python, Java, Go, and Rust,
+the exporters for CloudWatch Logs, Lambda logs, and DynamoDB use this shape. Each key is an
 operation name. Each value aggregates every occurrence of that name with `count`,
 `failedCount`, `minDurationMs`, `maxDurationMs`, `totalDurationMs`, `maxAttempt`, and the
 latest `type`, `subType`, and `status`. `result` and `error` appear only when the name
@@ -173,6 +174,26 @@ Firehose, SQS, OTLP, HTTP, and files accept an operations format option with the
     `telemetry.OperationsFormatByName`, or `telemetry.OperationsFormatBoth`. The default is
     the array. The S3, RDS, Redshift, and OpenSearch exporters write the `operations` array.
     Go has no OTLP exporter.
+
+=== "Rust"
+
+    The record type is `TelemetryRecord`. Its JSON keys are the ones shown above. Set the
+    operations format on an exporter builder with
+    `.operations_format(OperationsFormat::ByName)`.
+
+    An error is an `ErrorRecord` with `name` and `message`. It never has `cause`, because
+    the SDK reports errors without a cause chain. `name` is the error type that the SDK
+    reports, or `Error` when it reports none. The plugin cuts `name` and `message` at 8,192
+    code points and appends `…`.
+
+    An operation also carries `subType` and `parentId` when the SDK reports them. `attempt`
+    appears for steps only.
+
+    The exporters for CloudWatch Logs, Lambda logs, and DynamoDB have no operations format
+    option. They always write `operationsByName`. The exporters for EventBridge, Firehose,
+    SQS, OTLP, HTTP, and files take `.operations_format` with `OperationsFormat::Array`,
+    `OperationsFormat::ByName`, or `OperationsFormat::Both`. The default is the array. The
+    S3, Aurora, Redshift, and OpenSearch exporters write the `operations` array.
 
 ## Explore records in an editor or desktop app
 

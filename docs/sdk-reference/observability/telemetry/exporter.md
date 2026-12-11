@@ -67,15 +67,32 @@ exporter failure never fails the execution.
     Go 1.24 or later. Each AWS exporter takes a client from the AWS SDK for Go v2, so add
     the matching service module, such as `github.com/aws/aws-sdk-go-v2/service/s3`.
 
+=== "Rust"
+
+    ```bash
+    cargo add aws-durable-execution-sdk aws-durable-execution-sdk-telemetry-exporter
+    ```
+
+    The exporter requires Rust 1.94.1 or later and `aws-durable-execution-sdk` 1.1 or
+    later. No Cargo feature is on by default. `LambdaLogExporter` needs no feature. Every
+    other exporter is behind its own feature, and the feature brings in that exporter's
+    dependencies. The features are `aurora`, `cloudwatch-logs`, `dynamodb`, `eventbridge`,
+    `file`, `firehose`, `http`, `opensearch`, `otel`, `redshift`, `s3`, and `sqs`. Enable
+    the ones you use:
+
+    ```bash
+    cargo add aws-durable-execution-sdk-telemetry-exporter --features s3,dynamodb,eventbridge
+    ```
+
 ## Register the exporter
 
 Create the plugin and register it in your handler configuration. With no configuration,
 the exporter uses `LambdaLogExporter`, which writes each record as one `INFO` log line to
 your function's own CloudWatch log group. Your function already has permission to write
 its own logs, so this needs no new infrastructure and no new IAM permission. In
-TypeScript, Python, Java, and Go, this exporter writes the `operationsByName` map, not
-the `operations` array. With an application log level of `WARN` or higher, Lambda drops
-these `INFO` lines, so no records arrive.
+TypeScript, Python, Java, Go, and Rust, this exporter writes the `operationsByName` map,
+not the `operations` array. With an application log level of `WARN` or higher, Lambda
+drops these `INFO` lines, so no records arrive.
 
 === "TypeScript"
 
@@ -100,6 +117,15 @@ these `INFO` lines, so no records arrive.
     ```go
     --8<-- "examples/go/sdk-reference/observability/telemetry/basic-usage.go"
     ```
+
+=== "Rust"
+
+    ```rust
+    --8<-- "examples/rust/sdk-reference/observability/telemetry/basic-usage.rs"
+    ```
+
+    Without an exporter, the plugin writes each record as one JSON line to standard
+    output.
 
 You can query the records with CloudWatch Logs Insights right away. Durable functions
 always use the JSON log format. In TypeScript, Python, and Java, each record arrives as
@@ -192,6 +218,36 @@ fields executionName, status, durationMs
     **Returns:** A `*TelemetryPlugin`, which implements `durable.PluginFactory`. Pass it
     to `durable.WithPlugins`. The handler calls `CreatePlugin` once for each invocation.
 
+=== "Rust"
+
+    ```rust
+    impl DurableExecutionTelemetry {
+        pub fn builder() -> DurableExecutionTelemetryBuilder
+    }
+
+    impl DurableExecutionTelemetryBuilder {
+        pub fn exporter(self, exporter: impl TelemetryExporter) -> Self
+        pub fn emit_mode(self, emit_mode: EmitMode) -> Self
+        pub fn sampling_rate(self, rate: f64) -> Self
+        pub fn operation_detail(self, detail: OperationDetail) -> Self
+        pub fn content(self, content: ContentConfig) -> Self
+        pub fn build(self) -> DurableExecutionTelemetry
+    }
+    ```
+
+    **Parameters:**
+
+    - `builder()` takes no parameters. Every setting has a default. Call `build()` without
+        other calls to use every default.
+    - `exporter`: Adds an exporter. Call it once for each exporter. Without a call, the
+        plugin uses `LambdaLogExporter`.
+
+    **Returns:** A `DurableExecutionTelemetry`, which implements
+    `durable::plugin::PluginFactory`. Pass it to `durable::Options::builder().plugin(..)`,
+    then pass the built `Options` to `durable::run_with_options`. The SDK calls
+    `create_plugin` once for each invocation. `create_plugin` returns no plugin when
+    sampling excludes the execution.
+
 ## Choose exporters
 
 Log groups do not suit questions across thousands of executions, such as the slowest
@@ -215,7 +271,7 @@ where those questions are cheap to answer:
 | File system or Amazon EFS | `FileExporter`           | Local development and EFS persistence        |
 
 The plugin sends each record to every configured exporter. If one exporter fails, the
-others still receive the record. TypeScript, Java, and Go send to the exporters
+others still receive the record. TypeScript, Java, Go, and Rust send to the exporters
 concurrently. Python calls them one at a time on a single worker thread. A common setup
 uses one store for analytics, one for lookup, and one for alerting:
 
@@ -257,6 +313,24 @@ uses one store for analytics, one for lookup, and one for alerting:
     `Export` and `Flush` methods of one exporter value one at a time, so an exporter needs
     no lock for state that only those two methods use.
 
+=== "Rust"
+
+    ```rust
+    --8<-- "examples/rust/sdk-reference/observability/telemetry/multiple-exporters.rs"
+    ```
+
+    Each exporter has a builder that takes its destination, such as a bucket name or a
+    table name. `EventBridgeExporter::builder()` takes no argument. The `build` method of
+    every exporter builder returns a `Result`, so use `?`. It returns an error only when
+    the configuration alone shows that every export would fail. It makes no network call.
+
+    An AWS exporter creates its client on first use, from the default credential and region
+    chain. Call `region` on the builder to override the region. Call `client` to pass an
+    AWS SDK client you created.
+
+    Three Rust type names differ from the table: `DynamoDbExporter`, `SqsExporter`, and
+    `OtelExporter`. Each exporter other than `LambdaLogExporter` needs its Cargo feature.
+
 Each exporter has defaults that match the [MCP server](mcp.md) defaults. `S3Exporter`
 writes under the prefix `durable-execution-telemetry/` in Hive-style date partitions
 (`year=YYYY/month=MM/day=DD/`). The TypeScript exporter's
@@ -267,9 +341,9 @@ overwrite it. `DynamoDBExporter` writes the execution ARN to the `pk` attribute 
 emit time to the `sk` attribute. So a table keyed on `pk` and `sk` keeps every record,
 and a table keyed on `pk` alone, like the CDK stack's, keeps only the latest one. On a
 `pk`-only table, you can stop writing `sk` with `sortKey: ""` in TypeScript,
-`sort_key=None` in Python, `.sortKey("")` in Java, or
-`SortKeyField: telemetry.NoSortKey` in Go. On a table keyed on `pk` and `sk`, keep
-writing `sk`, because every write fails without it. `AuroraExporter` and
+`sort_key=None` in Python, `.sortKey("")` in Java,
+`SortKeyField: telemetry.NoSortKey` in Go, or `.without_sort_key()` in Rust. On a table
+keyed on `pk` and `sk`, keep writing `sk`, because every write fails without it. `AuroraExporter` and
 `RedshiftExporter` write to the `durable_execution_telemetry` table, and
 `OpenSearchExporter` writes to the `durable-execution-telemetry` index.
 `EventBridgeExporter` sends events to the default bus with the source
@@ -318,6 +392,11 @@ faster than an exporter can send them, the plugin sends only the latest one.
     including invocations that suspend or retry. Go has no failure-only mode. Use
     `EmitOnComplete` and filter on `status` downstream.
 
+=== "Rust"
+
+    Call `emit_mode` with `EmitMode::OnComplete`, `EmitMode::OnChange`, or
+    `EmitMode::OnFailure`.
+
 ## Sampling
 
 The sampling rate reduces how many executions produce records. It is a number from 0 to
@@ -345,6 +424,11 @@ a sampled-out execution emits none. You never receive a partly recorded executio
     Set `SamplingRate`. A value of 0 or less, or greater than 1, becomes 1. So you
     cannot set 0 to turn recording off. Leave the plugin out of `durable.WithPlugins`
     instead.
+
+=== "Rust"
+
+    Call `sampling_rate`. The `build` method clamps a value outside 0 to 1, and uses 1 for
+    `NaN`. Both cases log a warning. A rate of 0 records no execution.
 
 ## Operation detail
 
@@ -388,6 +472,28 @@ invocation that emitted it.
 
     Set `OperationDetail` to `telemetry.OperationDetailTopLevel` or
     `telemetry.OperationDetailFullTree`.
+
+=== "Rust"
+
+    Call `operation_detail` with `OperationDetail::TopLevel` or
+    `OperationDetail::FullTree`.
+
+    To keep the full tree across a resume, also call `plugin_child_operations_depth` on
+    `durable::Options::builder()`. A value of `1` keeps the children of top-level contexts,
+    `2` keeps their children too, and `u32::MAX` keeps the whole tree. The default is `0`.
+    Each preserved context runs its body again on every later replay, so keep the depth as
+    low as you can.
+
+    ```rust
+    let options = durable::Options::builder()
+        .plugin(
+            DurableExecutionTelemetry::builder()
+                .operation_detail(OperationDetail::FullTree)
+                .build(),
+        )
+        .plugin_child_operations_depth(1)
+        .build()?;
+    ```
 
 ## Content
 
@@ -456,6 +562,23 @@ the status from the output:
     A transform that panics omits its field. Transforms can run at the same time for
     different invocations, so they must be safe for concurrent use.
 
+=== "Rust"
+
+    ```rust
+    --8<-- "examples/rust/sdk-reference/observability/telemetry/redact-content.rs"
+    ```
+
+    Build a `ContentConfig` with `ContentConfig::new()`. `input` and `output` take a
+    `ContentSetting`: `Include`, `Omit`, or `ContentSetting::transform(f)`. A transform
+    takes a `serde_json::Value` and returns `Result<Value, BoxError>`. `operation_override`
+    takes an `OperationOverride::new(name)` with `.exclude()` or `.result(f)`. The plugin
+    omits operation results unless an override sets `.result`. A `.result` transform
+    receives the checkpointed result parsed as JSON, or a JSON string when the result is
+    not valid JSON. `include_errors(false)` omits operation errors. The execution error is
+    always recorded.
+
+    A transform that returns an `Err` or panics omits its field.
+
 ## Record size and truncation
 
 Every destination limits the size of a payload. For example, a CloudWatch Logs event can
@@ -480,6 +603,12 @@ purpose.
 A Go record has no error causes. So the Go plugin starts with operation results and sets
 no `droppedCauses`. Its `droppedInput` and `droppedOutput` are `true` when the plugin
 removed the input or the output.
+
+A Rust record has no error causes. So the Rust plugin starts with operation results and
+sets no `droppedCauses`. Its `droppedInput` and `droppedOutput` are `true` when the plugin
+removed the input or the output. Override a limit with `max_record_size_bytes` on the
+exporter's builder. For `LambdaLogExporter`, call `with_max_record_size_bytes` on
+`LambdaLogExporter::new()`.
 
 The default limits sit below each destination's hard limit, for example 256 KB for
 CloudWatch Logs and 400 KB for DynamoDB. The HTTP and file exporters have no default
