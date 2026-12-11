@@ -343,7 +343,8 @@ and a table keyed on `pk` alone, like the CDK stack's, keeps only the latest one
 `pk`-only table, you can stop writing `sk` with `sortKey: ""` in TypeScript,
 `sort_key=None` in Python, `.sortKey("")` in Java,
 `SortKeyField: telemetry.NoSortKey` in Go, or `.without_sort_key()` in Rust. On a table
-keyed on `pk` and `sk`, keep writing `sk`, because every write fails without it. `AuroraExporter` and
+keyed on `pk` and `sk`, keep writing `sk`, because every write fails without it.
+`AuroraExporter` and
 `RedshiftExporter` write to the `durable_execution_telemetry` table, and
 `OpenSearchExporter` writes to the `durable-execution-telemetry` index.
 `EventBridgeExporter` sends events to the default bus with the source
@@ -473,6 +474,12 @@ invocation that emitted it.
     Set `OperationDetail` to `telemetry.OperationDetailTopLevel` or
     `telemetry.OperationDetailFullTree`.
 
+    The Go SDK reports operations at every depth to plugins by default. So a `full-tree`
+    record keeps the children of finished child contexts after a resume. To limit the
+    depth, pass `durable.WithPluginChildOperationsDepth` to `durable.Start`. A depth of
+    `0` reports only the operations of the handler's context, and `1` also reports their
+    direct children.
+
 === "Rust"
 
     Call `operation_detail` with `OperationDetail::TopLevel` or
@@ -600,15 +607,9 @@ and `droppedOutput`. So you can always tell a trimmed record from a complete one
 Content transforms run before truncation, so prefer them to bound input and output on
 purpose.
 
-A Go record has no error causes. So the Go plugin starts with operation results and sets
-no `droppedCauses`. Its `droppedInput` and `droppedOutput` are `true` when the plugin
-removed the input or the output.
-
-A Rust record has no error causes. So the Rust plugin starts with operation results and
-sets no `droppedCauses`. Its `droppedInput` and `droppedOutput` are `true` when the plugin
-removed the input or the output. Override a limit with `max_record_size_bytes` on the
-exporter's builder. For `LambdaLogExporter`, call `with_max_record_size_bytes` on
-`LambdaLogExporter::new()`.
+A Go or Rust record has no error causes. So the Go and Rust plugins start with operation
+results and set no `droppedCauses`. Their `droppedInput` and `droppedOutput` are `true`
+when the plugin removed the input or the output.
 
 The default limits sit below each destination's hard limit, for example 256 KB for
 CloudWatch Logs and 400 KB for DynamoDB. The HTTP and file exporters have no default

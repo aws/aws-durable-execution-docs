@@ -108,8 +108,8 @@ Each entry in `operations` describes one durable operation, with its `name`, `ty
 when you opt in, as described in [Content](exporter.md#content).
 
 Destinations that cannot filter an array element by name store an `operationsByName`
-map instead of the `operations` array. In TypeScript, Python, Java, Go, and Rust,
-the exporters for CloudWatch Logs, Lambda logs, and DynamoDB use this shape. Each key is an
+map instead of the `operations` array. In TypeScript, Python, Java, Go, and Rust, the
+exporters for CloudWatch Logs, Lambda logs, and DynamoDB use this shape. Each key is an
 operation name. Each value aggregates every occurrence of that name with `count`,
 `failedCount`, `minDurationMs`, `maxDurationMs`, `totalDurationMs`, `maxAttempt`, and the
 latest `type`, `subType`, and `status`. `result` and `error` appear only when the name
@@ -167,7 +167,7 @@ Firehose, SQS, OTLP, HTTP, and files accept an operations format option with the
     top-level key of the record as its own item attribute. By default, the partition key is
     in `pk` and the sort key is in `sk`. `input`, `output`, and `operationsByName` are map
     attributes when the value is an object, so a query can address a nested value by its
-    document path. The item has no `recordJson` attribute.
+    document path.
 
     The exporters for EventBridge, Firehose, SQS, HTTP, and files take an
     `OperationsFormat` field. Set it to `telemetry.OperationsFormatArray`,
