@@ -74,11 +74,9 @@ exporter failure never fails the execution.
     ```
 
     The exporter requires Rust 1.94.1 or later and `aws-durable-execution-sdk` 1.1 or
-    later. No Cargo feature is on by default. `LambdaLogExporter` needs no feature. Every
-    other exporter is behind its own feature, and the feature brings in that exporter's
-    dependencies. The features for the exporters on this page are `aurora`,
-    `cloudwatch-logs`, `dynamodb`, `eventbridge`, `file`, `firehose`, `http`,
-    `opensearch`, `otel`, `redshift`, `s3`, and `sqs`. Enable the ones you use:
+    later. Each exporter other than `LambdaLogExporter` is behind its own Cargo feature:
+    `aurora`, `cloudwatch-logs`, `dynamodb`, `eventbridge`, `file`, `firehose`, `http`,
+    `opensearch`, `otel`, `redshift`, `s3`, or `sqs`. Enable the ones you use:
 
     ```bash
     cargo add aws-durable-execution-sdk-telemetry-exporter --features s3,dynamodb,eventbridge
@@ -124,9 +122,6 @@ drops these `INFO` lines, so no records arrive.
     --8<-- "examples/rust/sdk-reference/observability/telemetry/basic-usage.rs"
     ```
 
-    Without an exporter, the plugin writes each record as one JSON line to standard
-    output.
-
 You can query the records with CloudWatch Logs Insights right away. Durable functions
 always use the JSON log format. In TypeScript, Python, and Java, each record arrives as
 a JSON string in the `message` field of an `INFO` log line. Match the line, then parse
@@ -147,8 +142,9 @@ Each `parse` takes the first match in the record. The record writes the executio
 `executionName`, `status`, and `durationMs` before its operations, so the query reads the
 execution's values and not those of an operation.
 
-Go is the exception. Lambda leaves Go's application log lines as they are, so each Go
-record arrives as a bare JSON object, and Logs Insights discovers its fields directly:
+Go and Rust are the exceptions. Lambda leaves their application log lines as they are,
+so each record arrives as a bare JSON object, and Logs Insights discovers its fields
+directly:
 
 ```
 fields executionName, status, durationMs
@@ -206,17 +202,13 @@ fields executionName, status, durationMs
 
     ```go
     func New(cfg Config) *TelemetryPlugin
-    func (p *TelemetryPlugin) CreatePlugin(
-        ctx context.Context, info durable.InvocationHookInfo,
-    ) (*durable.Plugin, error)
     ```
 
     **Parameters:**
 
     - `cfg`: A `telemetry.Config`. Pass `telemetry.Config{}` to use every default.
 
-    **Returns:** A `*TelemetryPlugin`, which implements `durable.PluginFactory`. Pass it
-    to `durable.WithPlugins`. The handler calls `CreatePlugin` once for each invocation.
+    **Returns:** A plugin factory to pass to `durable.WithPlugins`.
 
 === "Rust"
 
@@ -226,27 +218,15 @@ fields executionName, status, durationMs
     }
 
     impl DurableExecutionTelemetryBuilder {
-        pub fn exporter(self, exporter: impl TelemetryExporter) -> Self
-        pub fn emit_mode(self, emit_mode: EmitMode) -> Self
-        pub fn sampling_rate(self, rate: f64) -> Self
-        pub fn operation_detail(self, detail: OperationDetail) -> Self
-        pub fn content(self, content: ContentConfig) -> Self
         pub fn build(self) -> DurableExecutionTelemetry
     }
     ```
 
     **Parameters:**
 
-    - `builder()` takes no parameters. Every setting has a default. Call `build()` without
-        other calls to use every default.
-    - `exporter`: Adds an exporter. Call it once for each exporter. Without a call, the
-        plugin uses `LambdaLogExporter`.
+    - None. Call `build()` on the new builder to use every default.
 
-    **Returns:** A `DurableExecutionTelemetry`, which implements
-    `durable::plugin::PluginFactory`. Pass it to `durable::Options::builder().plugin(..)`,
-    then pass the built `Options` to `durable::run_with_options`. The SDK calls
-    `create_plugin` once for each invocation. `create_plugin` returns no plugin when
-    sampling excludes the execution.
+    **Returns:** A plugin factory to pass to `durable::Options::builder().plugin(..)`.
 
 ## Choose exporters
 
@@ -309,26 +289,16 @@ uses one store for analytics, one for lookup, and one for alerting:
     `OTelExporter`. Its Aurora exporter is named `RDSExporter`. Use `NewFileExporter`
     and `NewHTTPExporter` to create the file and HTTP exporters.
 
-    The plugin sends a record to different exporters at the same time. It calls the
-    `Export` and `Flush` methods of one exporter value one at a time, so an exporter needs
-    no lock for state that only those two methods use.
-
 === "Rust"
 
     ```rust
     --8<-- "examples/rust/sdk-reference/observability/telemetry/multiple-exporters.rs"
     ```
 
-    Each exporter has a builder that takes its destination, such as a bucket name or a
-    table name. `EventBridgeExporter::builder()` takes no argument. The `build` method of
-    every exporter builder returns a `Result`, so use `?`. It makes no network call.
-
-    An AWS exporter creates its client on first use, from the default credential and region
-    chain. Call `region` on the builder to override the region. Call `client` to pass an
-    AWS SDK client you created.
-
-    Three Rust type names differ from the table: `DynamoDbExporter`, `SqsExporter`, and
-    `OtelExporter`. Each exporter other than `LambdaLogExporter` needs its Cargo feature.
+    Each AWS exporter creates its client on first use, from the default credential and
+    region chain. Set `region` or `client` on the exporter builder to override it. Three
+    Rust type names differ from the table: `DynamoDbExporter`, `SqsExporter`, and
+    `OtelExporter`.
 
 Each exporter has defaults that match the [MCP server](mcp.md) defaults. `S3Exporter`
 writes under the prefix `durable-execution-telemetry/` in Hive-style date partitions
@@ -394,7 +364,7 @@ faster than an exporter can send them, the plugin sends only the latest one.
 
 === "Rust"
 
-    Call `emit_mode` with `EmitMode::OnComplete`, `EmitMode::OnChange`, or
+    Set `emit_mode` to `EmitMode::OnComplete`, `EmitMode::OnChange`, or
     `EmitMode::OnFailure`.
 
 ## Sampling
@@ -427,8 +397,8 @@ a sampled-out execution emits none. You never receive a partly recorded executio
 
 === "Rust"
 
-    Call `sampling_rate`. The `build` method clamps a value outside 0 to 1, and uses 1 for
-    `NaN`. Both cases log a warning. A rate of 0 records no execution.
+    Set `sampling_rate`. The plugin clamps a value outside 0 to 1, and uses 1 for `NaN`.
+    Both cases log a warning.
 
 ## Operation detail
 
@@ -480,14 +450,13 @@ invocation that emitted it.
 
 === "Rust"
 
-    Call `operation_detail` with `OperationDetail::TopLevel` or
-    `OperationDetail::FullTree`.
+    Set `operation_detail` to `OperationDetail::TopLevel` or `OperationDetail::FullTree`.
 
-    To keep the full tree across a resume, also call `plugin_child_operations_depth` on
-    `durable::Options::builder()`. A value of `1` keeps the children of top-level contexts,
-    `2` keeps their children too, and `u32::MAX` keeps the whole tree. The default is `0`.
-    Each preserved context runs its body again on every later replay, so keep the depth as
-    low as you can.
+    To keep the full tree across a resume, also set `plugin_child_operations_depth` on
+    `durable::Options::builder()`. A value of `1` keeps the direct children of top-level
+    contexts, `2` keeps their children too, and `u32::MAX` keeps the whole tree. Each
+    preserved context costs an extra replay pass on resume, so keep the depth as low as
+    you can.
 
     ```rust
     let options = durable::Options::builder()
@@ -555,17 +524,12 @@ the status from the output:
     ```
 
     `ExcludeInput` and `ExcludeOutput` omit the execution input and output.
-    `InputTransform` and `OutputTransform` take the content decoded as JSON and return the
-    value to record. A struct arrives as a `map[string]any`, and a number arrives as a
-    `json.Number`. `Operations.Overrides` takes `OperationOverride` entries with an
-    `OperationName` and either `Exclude: true` or a `Result` transform. The plugin omits
-    operation results unless an override sets `Result`. A `Result` transform receives the
-    checkpointed result decoded as JSON, or the text as a `string` when it is not valid
-    JSON. It does not run your custom `Serdes`. `Operations.ExcludeErrors` omits operation
-    errors. The execution error is always recorded.
-
-    A transform that panics omits its field. Transforms can run at the same time for
-    different invocations, so they must be safe for concurrent use.
+    `InputTransform` and `OutputTransform` receive the content parsed as JSON, so a struct
+    arrives as a `map[string]any` and a number as a `json.Number`. `Operations.Overrides`
+    takes `OperationOverride` entries with an `OperationName`, and either `Exclude: true`
+    or a `Result` transform. The plugin omits operation results unless an override opts
+    one in. `Operations.ExcludeErrors` omits operation errors. Transforms can run at the
+    same time for different invocations, so they must be safe for concurrent use.
 
 === "Rust"
 
@@ -573,16 +537,12 @@ the status from the output:
     --8<-- "examples/rust/sdk-reference/observability/telemetry/redact-content.rs"
     ```
 
-    Build a `ContentConfig` with `ContentConfig::new()`. `input` and `output` take a
+    Build a `ContentConfig` with `ContentConfig::new()`. `input` and `output` accept a
     `ContentSetting`: `Include`, `Omit`, or `ContentSetting::transform(f)`. A transform
-    takes a `serde_json::Value` and returns `Result<Value, BoxError>`. `operation_override`
-    takes an `OperationOverride::new(name)` with `.exclude()` or `.result(f)`. The plugin
-    omits operation results unless an override sets `.result`. A `.result` transform
-    receives the checkpointed result parsed as JSON, or a JSON string when the result is
-    not valid JSON. `include_errors(false)` omits operation errors. The execution error is
-    always recorded.
-
-    A transform that returns an `Err` or panics omits its field.
+    receives a `serde_json::Value` and returns a `Result`. An `Err` omits the field.
+    `operation_override` takes an `OperationOverride::new(name)` with `.exclude()` or
+    `.result(f)`. The plugin omits operation results unless an override opts one in.
+    `include_errors(false)` omits operation errors.
 
 ## Record size and truncation
 
@@ -668,10 +628,10 @@ trimmed copy when a record is larger.
     }
     ```
 
-    Implement `Flusher` to receive `Flush() error`. Implement `SizeLimiter` to set
-    `MaxRecordSizeBytes() int`. Implement `RenderingSizeLimiter` when `Export` sends a form
-    other than the plain JSON of the record. It adds `Render(Record) ([]byte, error)`, and
-    the plugin measures the record size on that output.
+    Implement `Flusher` to receive `Flush() error`, and `SizeLimiter` to set
+    `MaxRecordSizeBytes() int`. Implement `RenderingSizeLimiter` to add
+    `Render(Record) ([]byte, error)`. The size limit measures the output of `Render` when
+    you provide it.
 
 ## Executions that end outside your function
 

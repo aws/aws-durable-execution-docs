@@ -146,54 +146,26 @@ Firehose, SQS, OTLP, HTTP, and files accept an operations format option with the
 
 === "Go"
 
-    The record type is `telemetry.Record`. Its JSON keys are the ones shown above. The Go
-    fields `StartTimestamp` and `EndTimestamp` serialize as `startTime` and `endTime`.
+    The record type is `telemetry.Record`. Set the operations format with
+    `OperationsFormat: telemetry.OperationsFormatByName`. Go has no OTLP exporter.
 
     An error has `type` and `message`, not `name` and `message`. It never has `cause`.
     The execution `error.type` is the Go type name of the error the handler returned,
     without the package, such as `StepError`. Its `message` is the text of the error's
-    `Cause()` when the error has a `Cause() error` method, and the text of `Error()`
-    otherwise. An operation's `error.type` is the type the SDK checkpointed, or `Error`
-    when the checkpoint holds none. The plugin never sets `stackTrace`.
+    `Cause()` when the error has that method. An operation's `error.type` is the type the
+    SDK checkpointed, or `Error` when the checkpoint holds none.
 
     The `operations` array includes operations without a name and leaves out their `name`
-    key. `operationsByName` excludes them. `attempt` is the checkpointed attempt count, and
-    the key is absent when the checkpoint holds none. `Record` also has a `Custom` map,
-    serialized as `custom`. The plugin never sets it, so emitted records have no `custom`
-    key.
-
-    The exporters for CloudWatch Logs, Lambda logs, and DynamoDB have no operations format
-    option. They always write `operationsByName`. The DynamoDB exporter writes each
-    top-level key of the record as its own item attribute. By default, the partition key is
-    in `pk` and the sort key is in `sk`. `input`, `output`, and `operationsByName` are map
-    attributes when the value is an object, so a query can address a nested value by its
-    document path.
-
-    The exporters for EventBridge, Firehose, SQS, HTTP, and files take an
-    `OperationsFormat` field. Set it to `telemetry.OperationsFormatArray`,
-    `telemetry.OperationsFormatByName`, or `telemetry.OperationsFormatBoth`. The default is
-    the array. The S3, RDS, Redshift, and OpenSearch exporters write the `operations` array.
-    Go has no OTLP exporter.
+    key. `operationsByName` excludes them.
 
 === "Rust"
 
-    The record type is `TelemetryRecord`. Its JSON keys are the ones shown above. Set the
-    operations format on an exporter builder with
-    `.operations_format(OperationsFormat::ByName)`.
+    The record type is `TelemetryRecord`. Set the operations format on an exporter builder
+    with `.operations_format(OperationsFormat::ByName)`.
 
     An error is an `ErrorRecord` with `name` and `message`. It never has `cause`, because
     the SDK reports errors without a cause chain. `name` is the error type that the SDK
-    reports, or `Error` when it reports none. The plugin cuts `name` and `message` at 8,192
-    code points and appends `…`.
-
-    An operation also carries `subType` and `parentId` when the SDK reports them. `attempt`
-    appears for steps only.
-
-    The exporters for CloudWatch Logs, Lambda logs, and DynamoDB have no operations format
-    option. They always write `operationsByName`. The exporters for EventBridge, Firehose,
-    SQS, OTLP, HTTP, and files take `.operations_format` with `OperationsFormat::Array`,
-    `OperationsFormat::ByName`, or `OperationsFormat::Both`. The default is the array. The
-    S3, Aurora, Redshift, and OpenSearch exporters write the `operations` array.
+    reports, or `Error` when it reports none.
 
 ## Explore records in an editor or desktop app
 
