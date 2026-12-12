@@ -1,0 +1,1219 @@
+# DAG specification
+
+!!! warning "Experimental"
+
+    The DAG API is experimental in every SDK. It may change or be removed in a
+    future release. The SDK entry points remain unexported until task T12 of the
+    implementation plan.
+
+## 1. Status and scope
+
+This specification defines a directed acyclic graph, called a DAG, for the five
+Durable Execution SDKs that implement it. The SDKs are JavaScript, Python,
+Java, Go, and Rust. C# has no DAG API in this plan.
+
+A DAG contains named tasks. Each task has one operation. A task can depend on
+other tasks. The scheduler starts a task after all its dependencies reach a
+terminal state. Independent ready tasks can run concurrently.
+
+The design has four fixed decisions.
+
+- A single `task` method registers a task. An operation builder selects its one
+    operation. This is Option C in the task API decision.
+- `dag` returns every task outcome in a `DagResult`. This is Option X with typed
+    access in the result API decision. Option Z is not included.
+- DAG belongs to the core SDK in all five languages.
+- Every public DAG symbol is experimental.
+
+The DAG adds one container operation for the graph. Each task then uses its
+native operation. A DAG with `N` single-operation tasks has `N + 1` operations.
+A task does not add a wrapper operation.
+
+### 1.1 Terms
+
+A **task** is one named node. It has data dependencies, ordering dependencies, a
+trigger rule, an optional `runIf` predicate, and one operation.
+
+A **data dependency** is a task handle in the `deps` argument. It supplies an
+ordering edge and a result to operation callbacks when the upstream task
+succeeds.
+
+An **ordering dependency** is a task handle added with `.after(...)`. It supplies
+an ordering edge only. It does not add a value to the resolved deps.
+
+A **resolved deps** object contains values for data dependencies that succeeded.
+A failed or skipped data dependency has no value.
+
+The **scheduler** evaluates trigger rules, applies `runIf`, starts operations,
+and builds the `DagResult`.
+
+### 1.2 Normative language
+
+The words **must**, **must not**, **should**, and **may** describe requirements.
+A statement without one of these words still describes the required design when
+it uses the present tense.
+
+## 2. Entry points
+
+The entry point runs the graph as a child context. The child context has SubType
+`Dag`. Its name is the DAG name. Its result is a `DagResult`.
+
+### 2.1 Signatures
+
+=== "TypeScript"
+
+    ```ts
+    context.dag(
+      name: string,
+      register: (dagCtx: DagContext) => void | HandleRecord | Promise<void | HandleRecord>,
+      config?: DagConfig,
+    ): DurablePromise<DagResult>
+    ```
+
+=== "Python"
+
+    ```python
+    context.dag(
+        register: Callable[[DagContext], object | None],
+        *,
+        name: str,
+        config: DagConfig | None = None,
+    ) -> DagResult
+    ```
+
+=== "Java"
+
+    ```java
+    DagResult dag(String name, Consumer<DagContext> register)
+    DagResult dag(String name, Consumer<DagContext> register, DagConfig config)
+    ```
+
+=== "Go"
+
+    ```go
+    func Dag(
+        ctx Context,
+        name string,
+        register func(*DagBuilder) error,
+        opts ...DagOption,
+    ) (*DagResult, error)
+    ```
+
+=== "Rust"
+
+    ```rust
+    pub fn dag<F>(&self, register: F) -> DagBuilder
+    where
+        F: FnOnce(&mut DagContext);
+    ```
+
+    The Rust builder requires `.name(...)`. It supports `.max_concurrency(...)`,
+    `.completion(...)`, `.default_trigger_rule(...)`, and `.nesting(...)`.
+
+The JavaScript `register` callback returns a record of handles. The record
+provides result types only. The SDK does not use it to order or identify tasks.
+A JavaScript registration callback may be async. Each task builder still runs
+synchronously when its `task` call executes.
+
+Python, Java, Go, and Rust use their native optional-configuration style. Go
+uses package functions because Go methods cannot declare type parameters.
+
+### 2.2 Entry point and one task
+
+=== "TypeScript"
+
+    ```ts
+    const result = await context.dag("diamond", (d) => {
+      const fetch = d.task("fetch", [], (op) =>
+        op.step(async (): Promise<number> => 10),
+      );
+      return { fetch };
+    });
+
+    const value = result.tasks.fetch?.result;
+    ```
+
+=== "Python"
+
+    ```python
+    def register(d):
+        fetch = d.task(
+            lambda op: op.step(lambda deps, step_context: 10),
+            name="fetch",
+        )
+        return {"fetch": fetch}
+
+    result = context.dag(register, name="diamond")
+    value = result.results["fetch"].result
+    ```
+
+=== "Java"
+
+    ```java
+    DagResult result = context.dag("diamond", d -> {
+        var fetch = d.task(
+                "fetch",
+                List.of(),
+                op -> op.step(Integer.class, (deps, stepContext) -> 10));
+    });
+    ```
+
+=== "Go"
+
+    ```go
+    result, err := durable.Dag(ctx, "diamond", func(d *durable.DagBuilder) error {
+        fetch := durable.Task(d, "fetch", nil,
+            func(op *durable.TaskOp) durable.TaskOperation[int] {
+                return durable.OpStep(op,
+                    func(_ durable.Deps, _ durable.StepContext) (int, error) {
+                        return 10, nil
+                    })
+            })
+        _ = fetch
+        return nil
+    })
+    ```
+
+=== "Rust"
+
+    ```rust
+    let result = ctx
+        .dag(|d| {
+            let fetch = d.task("fetch", &[], |op| {
+                op.step(|_deps, _step_context| async { Ok(10) })
+            });
+            let _ = fetch;
+        })
+        .name("diamond")
+        .await?;
+    ```
+
+## 3. Task registration
+
+### 3.1 `task`
+
+The canonical shape is:
+
+```text
+task(name, deps, build, config?) -> TaskHandle
+```
+
+`name` identifies the task. `deps` contains data dependencies. `build` selects
+one operation. `config` contains `runIf`.
+
+JavaScript has a no-deps overload. Python, Java, Go, and Rust provide their
+native no-deps forms. The effective arguments remain the same.
+
+The builder runs once for each `task` call. It runs synchronously during that
+call. It receives only the operation builder. It does not receive resolved deps.
+The SDK checks its result before `task` returns.
+
+`build` must return the descriptor created by this invocation's operation
+builder. The descriptor must come from a method call on that same builder. A
+second operation method call on one builder fails immediately.
+
+### 3.2 Operation builder
+
+The operation builder creates a descriptor. It does not start the operation.
+The scheduler starts the selected native operation later, under the task ID.
+
+The common operations are:
+
+| Method              | Operation          | Arguments after any deps-aware callback                    |
+| ------------------- | ------------------ | ---------------------------------------------------------- |
+| `step`              | Step               | Function, optional step config                             |
+| `wait`              | Wait               | Duration                                                   |
+| `invoke`            | Chained invoke     | Function ID, payload function, optional invoke config      |
+| `waitForCondition`  | Wait for condition | Check function, wait-for-condition config                  |
+| `runInChildContext` | Child context      | Child function, optional child config                      |
+| `map`               | Map                | Items or items function, map function, optional map config |
+| `parallel`          | Parallel           | Branches, optional parallel config                         |
+| `callback`          | Wait for callback  | Submitter, optional wait-for-callback config               |
+| `dag`               | Nested DAG         | Registration callback, optional DAG config                 |
+
+Python and Rust use snake_case for multiword method names.
+
+The operation config is the existing native operation config. DAG does not
+define a second retry or serialization model. The task name supplies the
+operation name. The descriptor must not expose a way to set another name.
+
+#### Callback argument order
+
+An operation callback receives resolved deps first when its task has data
+dependencies. A no-deps callback uses the native callback shape in TypeScript.
+Python, Java, Go, and Rust pass an empty deps object first when there are no data
+dependencies. This keeps one callback shape in those languages.
+
+For example, a TypeScript step callback has these forms:
+
+```ts
+type StepTaskFn<TDeps extends readonly AnyTaskHandle[], TResult> =
+  TDeps extends readonly []
+    ? (context: StepContext) => Promise<TResult>
+    : (deps: DepsMap<TDeps>, context: StepContext) => Promise<TResult>;
+```
+
+A failed or skipped data dependency has no entry in resolved deps. A callback
+must not receive a stale or fabricated value for it.
+
+A wait duration cannot depend on a task result. A parallel branch keeps the
+native branch function shape. It does not receive the task's resolved deps.
+
+#### TypeScript operation builder
+
+```ts
+export interface TaskOperationBuilder<
+  TDeps extends readonly AnyTaskHandle[],
+  TLogger extends DurableLogger = DurableLogger,
+> {
+  step<TResult>(
+    fn: StepTaskFn<TDeps, TResult, TLogger>,
+    config?: StepConfig<TResult>,
+  ): TaskOperation<TResult>;
+
+  wait(duration: Duration): TaskOperation<void>;
+
+  invoke<TIn, TOut>(
+    funcId: string,
+    payloadFn: PayloadTaskFn<TDeps, TIn>,
+    config?: InvokeConfig<TIn, TOut>,
+  ): TaskOperation<TOut>;
+
+  callback<TResult = string>(
+    submitter: SubmitterTaskFn<TDeps, TLogger>,
+    config?: WaitForCallbackConfig<TResult>,
+  ): TaskOperation<TResult>;
+
+  waitForCondition<TState>(
+    check: CheckTaskFn<TDeps, TState, TLogger>,
+    config: WaitForConditionConfig<TState>,
+  ): TaskOperation<TState>;
+
+  runInChildContext<TResult>(
+    fn: ChildTaskFn<TDeps, TResult, TLogger>,
+    config?: ChildConfig<TResult>,
+  ): TaskOperation<TResult>;
+
+  map<TIn, TOut>(
+    items: MapItems<TDeps, TIn>,
+    mapFunc: MapFunc<TIn, TOut, TLogger>,
+    config?: MapConfig<TIn, TOut>,
+  ): TaskOperation<BatchResult<TOut>>;
+
+  parallel<TOut>(
+    branches: (
+      | ParallelFunc<TOut, TLogger>
+      | NamedParallelBranch<TOut, TLogger>
+    )[],
+    config?: ParallelConfig<TOut>,
+  ): TaskOperation<BatchResult<TOut>>;
+
+  dag(
+    register: (
+      subDagCtx: DagContext<TLogger>,
+    ) => void | HandleRecord | Promise<void | HandleRecord>,
+    config?: DagConfig,
+  ): TaskOperation<DagResult>;
+}
+```
+
+`MapItems` is an array, or a function that returns an array. The function
+receives resolved deps. It runs at task execution time. It must be synchronous
+and deterministic.
+
+`PayloadTaskFn` computes the invoke payload from resolved deps. It may return a
+value or a promise. It does not receive a durable context.
+
+`SubmitterTaskFn` receives resolved deps, callback ID, and the native callback
+context. `CheckTaskFn` receives resolved deps, state, and the native check
+context. `ChildTaskFn` receives resolved deps and the child durable context.
+
+#### Python operation builder
+
+```python
+class TaskOperationBuilder:
+    def step(
+        self,
+        fn: Callable[[Deps, StepContext], T],
+        config: StepConfig | None = None,
+    ) -> TaskOperation[T]: ...
+
+    def wait(self, duration: Duration) -> TaskOperation[None]: ...
+
+    def invoke(
+        self,
+        function_name: str,
+        payload: Callable[[Deps], P],
+        config: InvokeConfig[P, R] | None = None,
+    ) -> TaskOperation[R]: ...
+
+    def callback(
+        self,
+        submitter: Callable[[Deps, str, WaitForCallbackContext], None],
+        config: WaitForCallbackConfig | None = None,
+    ) -> TaskOperation[Any]: ...
+
+    def wait_for_condition(
+        self,
+        check: Callable[[Deps, T, WaitForConditionCheckContext], T],
+        config: WaitForConditionConfig[T],
+    ) -> TaskOperation[T]: ...
+
+    def run_in_child_context(
+        self,
+        func: Callable[[Deps, DurableContext], T],
+        config: ChildConfig | None = None,
+    ) -> TaskOperation[T]: ...
+
+    def map(
+        self,
+        items: Sequence[U] | Callable[[Deps], Sequence[U]],
+        func: Callable[[DurableContext, U, int, Sequence[U]], T],
+        config: MapConfig | None = None,
+    ) -> TaskOperation[BatchResult[T]]: ...
+
+    def parallel(
+        self,
+        functions: Sequence[
+            Callable[[DurableContext], T] | ParallelBranch[T]
+        ],
+        config: ParallelConfig | None = None,
+    ) -> TaskOperation[BatchResult[T]]: ...
+
+    def dag(
+        self,
+        register: Callable[[DagContext], object | None],
+        config: DagConfig | None = None,
+    ) -> TaskOperation[DagResult]: ...
+```
+
+The map function and parallel branch functions keep their native callback
+shape. The items function receives resolved deps.
+
+#### Java operation builder
+
+Java passes `Deps` first to task operation callbacks. `Deps.get(handle)` returns
+`Optional<T>`. The optional is empty when that data dependency did not succeed.
+
+```java
+public interface TaskOperationBuilder {
+    <T> TaskOperation<T> step(Class<T> type, StepTaskFunction<T> fn);
+    <T> TaskOperation<T> step(Class<T> type, StepTaskFunction<T> fn, StepConfig config);
+
+    TaskOperation<Void> wait(Duration duration);
+
+    <I, O> TaskOperation<O> invoke(
+            String functionName,
+            Class<O> resultType,
+            PayloadTaskFunction<I> payloadFn,
+            InvokeConfig config);
+
+    <T> TaskOperation<T> callback(
+            Class<T> resultType,
+            CallbackTaskFunction submitter,
+            WaitForCallbackConfig config);
+
+    <T> TaskOperation<T> waitForCondition(
+            Class<T> stateType,
+            CheckTaskFunction<T> check,
+            WaitForConditionConfig<T> config);
+
+    <T> TaskOperation<T> runInChildContext(
+            Class<T> resultType,
+            ChildTaskFunction<T> fn,
+            RunInChildContextConfig config);
+
+    <I, O> TaskOperation<MapResult<O>> map(
+            Collection<I> items,
+            Class<O> resultType,
+            MapFunction<I, O> mapFunc,
+            MapConfig config);
+
+    <I, O> TaskOperation<MapResult<O>> map(
+            MapItemsTaskFunction<I> items,
+            Class<O> resultType,
+            MapFunction<I, O> mapFunc,
+            MapConfig config);
+
+    <T> TaskOperation<ParallelResult> parallel(
+            List<ParallelBranch<T>> branches,
+            ParallelConfig config);
+
+    TaskOperation<DagResult> dag(
+            Consumer<DagContext> register,
+            DagConfig config);
+}
+```
+
+The callback helper types have these shapes. `ParallelBranch<T>` is a DAG
+branch descriptor with a name, result type, native branch function, and optional
+`ParallelBranchConfig`:
+
+```java
+@FunctionalInterface
+interface StepTaskFunction<T> {
+    T apply(Deps deps, StepContext context);
+}
+
+@FunctionalInterface
+interface PayloadTaskFunction<I> {
+    I apply(Deps deps);
+}
+
+@FunctionalInterface
+interface CallbackTaskFunction {
+    void submit(Deps deps, String callbackId, StepContext context);
+}
+
+@FunctionalInterface
+interface CheckTaskFunction<T> {
+    WaitForConditionResult<T> check(Deps deps, T state, StepContext context);
+}
+
+@FunctionalInterface
+interface ChildTaskFunction<T> {
+    T apply(Deps deps, DurableContext context);
+}
+
+@FunctionalInterface
+interface MapItemsTaskFunction<I> {
+    Collection<I> items(Deps deps);
+}
+```
+
+Each operation method also has an overload that omits optional config.
+`MapFunction` and parallel branches keep their native callback shapes. Java may
+also accept `TypeToken<T>` wherever it accepts `Class<T>` for an operation result.
+
+#### Go operation functions
+
+Go uses package functions because methods cannot declare type parameters:
+
+```go
+func Task[T any](
+    d *DagBuilder,
+    name string,
+    deps []AnyHandle,
+    build func(op *TaskOp) TaskOperation[T],
+    opts ...TaskOption,
+) TaskHandle[T]
+
+func OpStep[T any](
+    op *TaskOp,
+    fn func(Deps, StepContext) (T, error),
+    opts ...StepOption,
+) TaskOperation[T]
+
+func OpWait(op *TaskOp, duration time.Duration) TaskOperation[Void]
+
+func OpInvoke[O, I any](
+    op *TaskOp,
+    functionID string,
+    payload func(Deps) (I, error),
+    opts ...InvokeOption,
+) TaskOperation[O]
+
+func OpCallback[O any](
+    op *TaskOp,
+    submitter func(Deps, StepContext, string) error,
+    opts ...WaitForCallbackOption,
+) TaskOperation[O]
+
+func OpWaitForCondition[S any](
+    op *TaskOp,
+    check func(Deps, StepContext, S) (S, error),
+    cfg ConditionConfig[S],
+) TaskOperation[S]
+
+func OpChild[O any](
+    op *TaskOp,
+    fn func(Deps, Context) (O, error),
+    opts ...ChildOption,
+) TaskOperation[O]
+
+func OpMap[I, O any](
+    op *TaskOp,
+    items []I,
+    fn func(Context, I, int) (O, error),
+    opts ...BatchOption,
+) TaskOperation[BatchResult[O]]
+
+func OpMapFromDeps[I, O any](
+    op *TaskOp,
+    items func(Deps) ([]I, error),
+    fn func(Context, I, int) (O, error),
+    opts ...BatchOption,
+) TaskOperation[BatchResult[O]]
+
+func OpParallel[O any](
+    op *TaskOp,
+    branches []Branch[O],
+    opts ...BatchOption,
+) TaskOperation[BatchResult[O]]
+
+func OpSubDag(
+    op *TaskOp,
+    register func(*DagBuilder) error,
+    opts ...DagOption,
+) TaskOperation[*DagResult]
+```
+
+`OpChild` is the `runInChildContext` operation. `OpSubDag` is the nested `dag`
+operation. Go has separate map functions for static items and deps-derived
+items. This keeps the Go type checks at compile time.
+
+#### Rust operation builder
+
+Rust task operation descriptors do not implement `Future`. They expose only
+configuration methods. They do not expose `.name()`, `.future()`, `.spawn()`,
+or `.await`. This prevents a registration callback from starting an operation.
+
+```rust
+pub struct TaskOperationBuilder<'a> { /* ... */ }
+
+impl<'a> TaskOperationBuilder<'a> {
+    pub fn step<O, F, Fut>(&self, f: F) -> StepTaskOperation<O>
+    where
+        F: FnOnce(Deps, StepContext) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
+
+    pub fn wait(&self, duration: Duration) -> WaitTaskOperation;
+
+    pub fn invoke<O, I, P>(&self, function_id: &str, payload: P) -> InvokeTaskOperation<O>
+    where
+        P: FnOnce(Deps) -> Result<I, BoxError> + Send + 'static;
+
+    pub fn callback<O, F, Fut>(&self, submitter: F) -> CallbackTaskOperation<O>
+    where
+        F: FnOnce(Deps, StepContext, String) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<(), BoxError>> + Send + 'static;
+
+    pub fn wait_for_condition<S, F, Fut>(
+        &self,
+        check: F,
+        initial_state: S,
+    ) -> WaitForConditionTaskOperation<S>
+    where
+        F: Fn(Deps, StepContext, S) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<S, BoxError>> + Send + 'static;
+
+    pub fn run_in_child_context<O, F, Fut>(&self, f: F) -> ChildTaskOperation<O>
+    where
+        F: FnOnce(Deps, DurableContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
+
+    pub fn map<I, O, F, Fut>(
+        &self,
+        items: Vec<I>,
+        f: F,
+    ) -> MapTaskOperation<I, O>
+    where
+        F: Fn(DurableContext, I, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
+
+    pub fn map_from_deps<I, O, F, Fut, G>(
+        &self,
+        items: G,
+        f: F,
+    ) -> MapTaskOperation<I, O>
+    where
+        G: FnOnce(Deps) -> Result<Vec<I>, BoxError> + Send + 'static,
+        F: Fn(DurableContext, I, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
+
+    pub fn parallel<O>(
+        &self,
+        branches: Vec<Branch<O>>,
+    ) -> ParallelTaskOperation<O>;
+
+    pub fn dag<F>(&self, register: F) -> DagTaskOperation
+    where
+        F: FnOnce(&mut DagContext) + Send + 'static;
+}
+```
+
+Each descriptor exposes the native operation's configuration methods, except
+`.name()`, `.future()`, `.spawn()`, and execution methods. The wait-for-condition
+descriptor exposes the native wait-strategy methods. The map and parallel
+descriptors expose their native completion, nesting, concurrency, serdes, and
+summary methods. The nested DAG descriptor exposes the DAG configuration
+methods.
+
+### 3.3 Task config and handles
+
+`TaskConfig` contains `runIf`:
+
+```ts
+interface TaskConfig<TDeps extends readonly AnyTaskHandle[]> {
+  runIf?: (deps: DepsMap<TDeps>) => boolean;
+}
+```
+
+`runIf` must be synchronous and deterministic. It receives resolved deps. It
+runs after the trigger rule permits the task and before the operation starts.
+
+`TaskHandle<TName, TResult>` has two chainable methods:
+
+```ts
+interface TaskHandle<TName extends string, TResult> {
+  after(...deps: readonly AnyTaskHandle[]): this;
+  triggerRule(rule: TriggerRule): this;
+}
+```
+
+Python uses `after(*handles)` and `trigger_rule(rule)`. Go uses `After` and
+`TriggerRule`. Rust uses `after` and `trigger_rule`.
+
+`.after(...)` adds ordering dependencies. It does not add values to resolved
+deps. The added edges participate in the trigger rule. A later `.triggerRule`
+call replaces the earlier rule for that task.
+
+### 3.4 Registration errors
+
+Registration must complete before any task starts. These errors fail the DAG
+operation with no task operation events:
+
+| Condition                                     | Error                                      |
+| --------------------------------------------- | ------------------------------------------ |
+| Invalid task name                             | `DagInvalidTaskNameError`                  |
+| Duplicate task name                           | `DagDuplicateTaskError`                    |
+| Dependency from another DAG                   | `DagForeignDependencyError`                |
+| Unknown dependency                            | `DagUnknownDependencyError`                |
+| Dependency cycle                              | `DagCycleError`                            |
+| Builder produced no operation                 | `DagTaskOperationError`, reason `NONE`     |
+| Builder called two operation methods          | `DagTaskOperationError`, reason `MULTIPLE` |
+| Builder returned another builder's descriptor | `DagTaskOperationError`, reason `FOREIGN`  |
+
+Java appends `Exception` to exception type names. Go returns the corresponding
+error values. Rust returns the corresponding error variants.
+
+The SDK must reconstruct these error types from checkpoints. A nested DAG
+registration error fails the nested task with the original error type.
+
+## 4. Task names and IDs
+
+### 4.1 Names
+
+A task name must:
+
+- match `^[a-zA-Z0-9_]+$`;
+- contain 1 to 100 characters;
+- not contain the substring `DAG_NODE_T_`.
+
+The substring check is case-sensitive. It prevents a task name from creating an
+ambiguous ID boundary.
+
+### 4.2 IDs
+
+The logical task ID is:
+
+```text
+{dagId}-DAG_NODE_T_{name}
+```
+
+`dagId` is the logical ID of the DAG container. The SDK applies its normal
+entity-ID hash before it writes the ID to history. The same rule applies at
+every nesting level.
+
+A task ID depends on the DAG scope and task name only. It does not depend on:
+
+- registration order;
+- start or completion order;
+- retry attempts;
+- replay order;
+- completion order in another concurrent task.
+
+A nested DAG has a different `dagId`. So the same task name in an outer DAG and
+an inner DAG produces different IDs.
+
+T1 supplies the internal explicit-ID path. T2 constructs these IDs. Task
+operation IDs do not advance the context's counter.
+
+## 5. Scheduling, trigger rules, and skips
+
+### 5.1 Scheduler
+
+The scheduler tracks all registered tasks. It evaluates a task after all its
+data and ordering dependencies are terminal. `SUCCEEDED`, `FAILED`, and
+`SKIPPED` are terminal. `STARTED` is not terminal.
+
+Ready tasks run concurrently up to `maxConcurrency`. If `maxConcurrency` is not
+set, the DAG adds no concurrency limit. A native map or parallel task still
+applies its own concurrency limit.
+
+A failed task does not stop independent tasks. The scheduler drains all work
+that can still run. A default DAG therefore runs every task whose trigger rule
+allows it, even after another task fails.
+
+A skip writes no operation events. It still releases downstream scheduling, so
+a skip can cascade through default `ALL_SUCCESS` tasks.
+
+### 5.2 Trigger rules
+
+The trigger rule uses the terminal states of all upstream data and ordering
+dependencies. The six rules are:
+
+| Rule          | Runs when                                                    | Empty upstream set |
+| ------------- | ------------------------------------------------------------ | ------------------ |
+| `ALL_SUCCESS` | Every upstream task succeeded                                | Runs               |
+| `ALL_FAILED`  | Every upstream task failed, and at least one upstream exists | Does not run       |
+| `ALL_DONE`    | Every upstream task is terminal                              | Runs               |
+| `ANY_SUCCESS` | At least one upstream task succeeded                         | Does not run       |
+| `ANY_FAILED`  | At least one upstream task failed                            | Does not run       |
+| `NONE_FAILED` | No upstream task failed                                      | Runs               |
+
+`ALL_SUCCESS`, `ALL_FAILED`, `ALL_DONE`, and `NONE_FAILED` require all upstream
+tasks to be terminal before evaluation. `ANY_SUCCESS` and `ANY_FAILED` use the
+same scheduler barrier, then test whether any upstream has the requested state.
+`ANY_FAILED` and `ALL_FAILED` require at least one upstream.
+
+`ALL_SUCCESS` is the default. `defaultTriggerRule` in DAG config changes the
+default for tasks that do not call `.triggerRule(...)`.
+
+### 5.3 `runIf` and skip reasons
+
+The scheduler evaluates the trigger rule first. If the rule is not met, the task
+is `SKIPPED` with skip reason `TRIGGER_RULE`.
+
+If the trigger rule is met and `runIf` returns false, the task is `SKIPPED` with
+skip reason `RUN_IF_PREDICATE`. Its operation does not start.
+
+If `runIf` throws, the DAG aborts with `DagPredicateError`. The task gets no
+terminal state. The scheduler starts no more tasks. The DAG container records
+the failure. Compensation tasks must not run because of this abort.
+
+A throwing predicate is a deterministic code error. It is not a failed task
+outcome. So the DAG does not convert it to `COMPLETED_WITH_FAILURES`.
+
+### 5.4 Operation failures
+
+A native operation failure makes the task `FAILED`. The task error is the native
+operation error, such as `StepError`, `InvokeError`, or `ChildContextError`.
+The scheduler still drains other runnable tasks unless early completion stops
+it.
+
+The DAG operation itself succeeds and returns `DagResult` when task failures
+were drained. The caller can inspect `failed()` or call `throwIfError()`.
+
+## 6. `DagResult`
+
+### 6.1 Task outcomes
+
+A task outcome has these fields:
+
+| Field        | Meaning                                                 |
+| ------------ | ------------------------------------------------------- |
+| `name`       | Task name                                               |
+| `status`     | `SUCCEEDED`, `FAILED`, `SKIPPED`, or `STARTED`          |
+| `result`     | Result of a successful task                             |
+| `error`      | Native error of a failed task                           |
+| `skipReason` | `TRIGGER_RULE` or `RUN_IF_PREDICATE` for a skipped task |
+
+`STARTED` means that the task was running when early completion ended the DAG.
+A task that never started has no outcome. A skipped task has an outcome even
+though it has no operation checkpoint.
+
+### 6.2 Common result members
+
+Every SDK exposes these concepts:
+
+- `successCount`, the number of `SUCCEEDED` tasks;
+- `failureCount`, the number of `FAILED` tasks;
+- `skippedCount`, the number of `SKIPPED` tasks;
+- `totalCount`, the number of registered tasks;
+- `completionReason`;
+- `succeeded()`, `failed()`, and `skipped()` collections;
+- `throwIfError()`.
+
+`totalCount` includes registered tasks that never started. `STARTED` and
+never-started tasks do not count as successes, failures, or skips. So the three
+outcome counts can be less than `totalCount` after early completion.
+
+`succeeded()`, `failed()`, and `skipped()` return task outcomes in registration
+order. A `STARTED` outcome appears only in the per-task result collection.
+
+`throwIfError()` throws the first failed task's native error in registration
+order. It returns normally when no task failed. Skips and `STARTED` outcomes do
+not make it throw.
+
+### 6.3 Completion reasons
+
+The completion reasons are:
+
+| Reason                        | Meaning                                                    |
+| ----------------------------- | ---------------------------------------------------------- |
+| `ALL_COMPLETED`               | All registered tasks became terminal and no task failed    |
+| `COMPLETED_WITH_FAILURES`     | All runnable work drained and at least one task failed     |
+| `MIN_SUCCESSFUL_REACHED`      | `minSuccessful` stopped the scheduler early                |
+| `FAILURE_TOLERANCE_EXCEEDED`  | A configured failure tolerance stopped the scheduler early |
+| `CUSTOM_COMPLETION_SUCCEEDED` | `shouldComplete` stopped the scheduler with success        |
+| `CUSTOM_COMPLETION_FAILED`    | `shouldComplete` stopped the scheduler with failure        |
+
+`COMPLETED_WITH_FAILURES` does not throw by itself. An empty DAG returns
+`ALL_COMPLETED`, with all counts equal to zero.
+
+### 6.4 Per-language access
+
+=== "TypeScript"
+
+    `register` returns a record of handles. `DagResult` maps those handles to
+    typed task outcomes:
+
+    ```ts
+    const result = await context.dag("diamond", (d) => {
+      const fetch = d.task("fetch", [], (op) =>
+        op.step(async (): Promise<number> => 10),
+      );
+      const doubled = d.task("doubled", [fetch], (op) =>
+        op.step(async (deps): Promise<number> => deps.fetch! * 2),
+      );
+      return { fetch, doubled };
+    });
+
+    result.tasks.doubled?.result; // number | undefined
+    result.tasks.doubled?.status; // TaskStatus | undefined
+    result.tasks["other"]?.result; // unknown
+    ```
+
+    The runtime object is `DagResult<THandles>`:
+
+    ```ts
+    interface DagResult<
+      THandles extends Record<string, AnyTaskHandle> = Record<string, never>,
+    > {
+      readonly tasks: {
+        readonly [K in keyof THandles]?: TaskExecution<ResultOf<THandles[K]>>;
+      } & Readonly<Record<string, TaskExecution | undefined>>;
+
+      succeeded(): TaskExecution[];
+      failed(): TaskExecution[];
+      skipped(): TaskExecution[];
+      readonly successCount: number;
+      readonly failureCount: number;
+      readonly skippedCount: number;
+      readonly totalCount: number;
+      readonly completionReason: DagCompletionReason;
+      throwIfError(): void;
+    }
+    ```
+
+    The SDK builds `tasks` with `Object.create(null)`. So task names such as
+    `__proto__` and `constructor` are ordinary keys. The SDK does not expose
+    `getResult`, `getStatus`, or a `results` map.
+
+=== "Python"
+
+    ```python
+    value = result.results["merge"].result
+    execution = result.results["merge"]
+    ```
+
+    `DagResult.results` is a `dict[str, TaskExecution]`. The result also exposes
+    `success_count`, `failure_count`, `skipped_count`, `total_count`,
+    `completion_reason`, `succeeded()`, `failed()`, `skipped()`, and
+    `throw_if_error()`.
+
+=== "Java"
+
+    ```java
+    Optional<Integer> value = result.getResult("merge", Integer.class);
+    ```
+
+    `getResult(String, Class<T>)` returns an empty optional when the task did
+    not succeed or has no outcome. Java also exposes `succeeded()`, `failed()`,
+    `skipped()`, `successCount()`, `failureCount()`, `skippedCount()`,
+    `totalCount()`, `completionReason()`, and `throwIfError()`. A `TypeToken<T>`
+    overload supports generic result types.
+
+=== "Go"
+
+    ```go
+    value, ok := durable.ResultByName[int](result, "merge")
+    ```
+
+    `ResultByName` returns the value and `true` only for a successful task.
+    `DagResult` also exposes `Succeeded()`, `Failed()`, `Skipped()`,
+    `SuccessCount()`, `FailureCount()`, `SkippedCount()`, `TotalCount()`,
+    `CompletionReason()`, and `ThrowIfError() error`.
+
+=== "Rust"
+
+    ```rust
+    let value: Option<i32> = result.get::<i32>("merge");
+    ```
+
+    `get` returns `Some(value)` only for a successful task. `DagResult` also
+    exposes `succeeded()`, `failed()`, `skipped()`, `success_count()`,
+    `failure_count()`, `skipped_count()`, `total_count()`,
+    `completion_reason()`, and `throw_if_error()`.
+
+Typed access uses the task name. It does not use a handle after `dag()`
+returns. A completed DAG can replay from its checkpoint without running
+`register`, so a handle variable outside `register` may be unassigned.
+
+## 7. Execution history
+
+### 7.1 DAG container
+
+The DAG container emits `ContextStarted`, then `ContextSucceeded` or
+`ContextFailed`. Its SubType is `Dag`. Its `Name` is the DAG name. Its `Id` is
+the DAG container ID.
+
+Task operations use the DAG container as `ParentId`. A task name is the native
+operation name. There is no per-task wrapper.
+
+### 7.2 Native operations
+
+| Task kind          | Native history under the DAG container                                    |
+| ------------------ | ------------------------------------------------------------------------- |
+| Step               | `StepStarted` and a terminal step event, SubType `Step`, name = task name |
+| Wait               | `WaitStarted` and `WaitSucceeded`, SubType `Wait`, name = task name       |
+| Invoke             | `ChainedInvokeStarted` and a terminal invoke event, name = task name      |
+| Wait for condition | Step events, SubType `WaitForCondition`, name = task name                 |
+| Child context      | Context events, SubType `RunInChildContext`, name = task name             |
+| Map                | Context events, SubType `Map`, name = task name                           |
+| Parallel           | Context events, SubType `Parallel`, name = task name                      |
+| Callback           | The two-level callback shape in section 7.3                               |
+| Nested DAG         | Context events, SubType `Dag`, name = task name                           |
+
+Map iterations and parallel branches follow the native map and parallel history
+rules. `nesting` controls whether those child contexts are checkpointed or
+virtual. The DAG scheduler does not add another wrapper around them.
+
+A child context failure is recorded as `ChildContextError`, as it is for a
+standalone child context. A nested DAG registration error retains its original
+error type.
+
+### 7.3 Callback task
+
+A callback task has an outer container and the native wait-for-callback shape:
+
+```text
+ContextStarted   SubType=Callback         Name=<task>  ParentId=<dag>
+  ContextStarted SubType=WaitForCallback  Name=<task>  ParentId=<callback container>
+    CallbackStarted SubType=Callback                   ParentId=<waitForCallback>
+    StepStarted     SubType=Step                       ParentId=<waitForCallback>
+```
+
+The inner step runs the submitter. The callback operation has no name of its
+own. The task name belongs to the outer container and the wait-for-callback
+operation.
+
+### 7.4 Nested DAG
+
+The nested task is a `Dag` container under the outer DAG container. Its name is
+the task name. Inner task operations have the nested container as `ParentId`.
+The nested task result is a `DagResult`.
+
+## 8. Checkpoint format and replay
+
+### 8.1 Normal result
+
+The DAG container checkpoints a serialized `DagResult`. The logical payload
+contains:
+
+- one outcome per started or skipped task;
+- `successCount`, `failureCount`, `skippedCount`, and `totalCount`;
+- `completionReason`.
+
+A task outcome includes its name, status, and the result, error, or skip reason
+that applies. The serialized payload must preserve native result and error
+types through the SDK's serdes.
+
+A completed DAG replays from this checkpoint without running `register`.
+
+### 8.2 Large results
+
+The checkpoint size limit is the SDK's existing checkpoint limit.
+
+When the serialized `DagResult` exceeds that limit, the DAG checkpoint stores an
+SDK-owned envelope instead of the per-task outcomes. The envelope contains:
+
+- `successCount`, `failureCount`, `skippedCount`, and `totalCount`;
+- `completionReason`;
+- the names of tasks whose status is `STARTED`.
+
+The checkpoint also requests child replay, using the SDK's existing
+`ReplayChildren` mechanism or its equivalent.
+
+On replay, every SDK runs the DAG body again. This rule includes JavaScript. The
+SDK runs `register` and the scheduler again. Each task operation reads its own
+checkpoint instead of running its body. Tasks with no operation checkpoint
+recompute their skip state from the deterministic registration and predicates.
+
+The envelope overrides the values computed by the rerun:
+
+- the envelope counts replace the computed counts;
+- the envelope `completionReason` replaces the computed reason;
+- the envelope `STARTED` names replace the computed `STARTED` set.
+
+These overrides preserve early completion. A replay after early completion
+returns the same `STARTED` set and the same never-started omissions.
+
+An SDK must not reconstruct a large `DagResult` only from per-task checkpoints
+without rerunning the body. That would give JavaScript different behavior from
+the other SDKs.
+
+This rule is an open question until the design owner confirms it. Section 13
+states the decision that is needed.
+
+## 9. Configuration and completion
+
+### 9.1 DAG config
+
+`DagConfig` has these fields:
+
+| Field                | Meaning                                                 |
+| -------------------- | ------------------------------------------------------- |
+| `maxConcurrency`     | Maximum number of task operations running at once       |
+| `completionConfig`   | Early-completion rules                                  |
+| `defaultTriggerRule` | Default trigger rule for tasks without an explicit rule |
+| `nesting`            | Default nesting for map and parallel tasks              |
+
+`nesting` uses the existing `NESTED` and `FLAT` values. A map or parallel
+operation config can override it.
+
+Go exposes these as `DagOption` values. Rust exposes them as builder methods.
+Java uses its builder pattern. Python uses a `DagConfig` dataclass.
+
+### 9.2 Completion config
+
+`completionConfig` reuses the existing map and parallel completion concepts:
+
+- `minSuccessful`;
+- `toleratedFailureCount`;
+- `toleratedFailurePercentage`;
+- `shouldComplete`, where the SDK supports custom completion for map and
+    parallel.
+
+`shouldComplete` is mutually exclusive with the threshold fields. The existing
+SDK validation rules apply. For example, `minSuccessful` must be at least one,
+and a failure percentage must be in the SDK's accepted range.
+
+A DAG without `completionConfig` drains all runnable tasks. Its completion
+reason is `ALL_COMPLETED` when no task failed, or `COMPLETED_WITH_FAILURES` when
+at least one task failed.
+
+The scheduler evaluates a configured completion rule after each task becomes
+terminal. A rule can complete the DAG before all tasks start. Then the scheduler
+starts no new tasks.
+
+For a custom predicate, the progress snapshot contains:
+
+- `successCount`;
+- `failureCount`;
+- `completedCount`;
+- `totalCount`;
+- `allItemsRegistered`.
+
+`completedCount` includes successful, failed, and skipped tasks.
+`totalCount` is the number of registered tasks. `allItemsRegistered` is true
+after registration finishes. The predicate must be deterministic and must not
+start durable operations.
+
+### 9.3 Early completion outcomes
+
+After early completion:
+
+- tasks already running have status `STARTED`;
+- tasks that never started have no outcome;
+- successful, failed, and skipped tasks keep their outcomes;
+- `totalCount` remains the number of registered tasks;
+- the completion reason records the rule that stopped the scheduler.
+
+A task that is running when the DAG completes can have a native operation
+checkpoint in progress. Its `DagResult` status is still `STARTED`.
+
+## 10. Error behavior
+
+Registration and predicate errors fail the DAG operation. They do not produce a
+successful `DagResult`.
+
+Task operation errors are task outcomes. They do not fail the DAG operation
+when the scheduler can return a `DagResult`. The caller chooses whether to call
+`throwIfError()`.
+
+A failed DAG container records its error. Error reconstruction must preserve
+the DAG error type and the original task operation error types.
+
+## 11. Experimental marking
+
+Every public DAG symbol must carry the language's experimental marking from the
+first implementation PR:
+
+| SDK    | Required marking                                                                                 |
+| ------ | ------------------------------------------------------------------------------------------------ |
+| JS     | `@experimental` TSDoc tag                                                                        |
+| Python | `Experimental; may change or be removed in a future release.` in the docstring                   |
+| Java   | `@Experimental` from `software.amazon.lambda.durable.annotations.Experimental`                   |
+| Go     | `// EXPERIMENTAL: this ... is experimental and may be changed or removed ...` in the doc comment |
+| Rust   | `/// Experimental: this ... may change or be removed in a future release.` in the doc comment    |
+
+The marking applies to entry points, builders, handles, result types, config
+types, errors, enums, helper functions, and operation descriptor types. It also
+applies while `dag` is unexported.
+
+## 12. Implementation map
+
+Every implementation task uses the following sections:
+
+| Task | Required sections                                                    |
+| ---- | -------------------------------------------------------------------- |
+| T1   | Section 4.2 for explicit IDs; section 7 for native operation history |
+| T2   | Sections 2, 3, 4, and 10                                             |
+| T3   | Sections 5.1, 5.4, 6, 7.1, 7.2, 8.1, and 9.1                         |
+| T4   | Sections 3.3, 5.1, and 6.3                                           |
+| T5   | Sections 5.2, 5.3, 6.1, and 6.2                                      |
+| T6   | Sections 3.2, 7.2, and 8                                             |
+| T7   | Sections 3.2, 7.2, and 9.1                                           |
+| T8   | Sections 3.2 and 7.3                                                 |
+| T9   | Sections 3.2, 3.4, 4.2, 7.4, and 10                                  |
+| T10  | Sections 6.1, 6.3, 8.2, and 9                                        |
+| T11  | Section 6.4 and each operation callback shape in section 3.2         |
+| T12  | Sections 1, 2, 11, and the examples in section 2.2                   |
+
+## 13. Open questions
+
+### 13.1 Large-result replay
+
+The rule in section 8.2 needs confirmation from the design owner. It requires
+the DAG body to run again in every SDK when the result exceeds the checkpoint
+limit. JavaScript must use the same rule. The envelope counts,
+`completionReason`, and `STARTED` names override the rerun values.
+
+The alternative is to reconstruct a large result from per-task checkpoints
+without rerunning the body in JavaScript. That alternative is not the rule in
+this specification.
+
+### 13.2 Trigger rule names and empty upstreams
+
+The decision documents name `ALL_SUCCESS`, `ALL_DONE`, `ALL_FAILED`, and
+`ANY_FAILED`. This specification completes the six-rule set with `ANY_SUCCESS`
+and `NONE_FAILED`. The empty-upstream table in section 5.2 also needs
+confirmation.
+
+### 13.3 Default concurrency
+
+This specification leaves `maxConcurrency` unbounded when it is omitted. The
+decision documents do not set a default. The design owner should confirm this
+choice before T3.
+
+### 13.4 Java dependency convenience
+
+The Java Option C sketch also showed `.reads(handle)` as a way to add data
+dependencies after `task(name, build)`. This specification uses the plan's
+`task(name, deps, build, config?)` shape only. A later task may add `.reads` as
+syntax sugar if the design owner requests it.
+
+### 13.5 Cross-run task-ID conformance
+
+The current requirement format validates one execution at a time. It cannot
+compare task IDs across two independent executions. The conformance suite uses
+two scenarios with different completion orders. A later conformance change
+needs a small cross-run checker if CI must compare those histories directly.
+
+### 13.6 Event-count assertions
+
+The current conformance runner does not implement `ExpectedEventCount`. The DAG
+requirements omit event counts. A separate conformance change can add that
+field and then add exact counts for deterministic scenarios.
