@@ -63,11 +63,13 @@ The entry point runs the graph as a child context. The child context has SubType
 === "TypeScript"
 
     ```ts
-    context.dag(
+    context.dag<
+      THandles extends Record<string, AnyTaskHandle> = Record<string, never>,
+    >(
       name: string,
-      register: (dagCtx: DagContext) => void | HandleRecord | Promise<void | HandleRecord>,
+      register: (dagCtx: DagContext) => THandles | void | Promise<THandles | void>,
       config?: DagConfig,
-    ): DurablePromise<DagResult>
+    ): DurablePromise<DagResult<THandles>>
     ```
 
 === "Python"
@@ -388,12 +390,14 @@ export interface TaskOperationBuilder<
     config?: ParallelConfig<TOut>,
   ): TaskOperation<BatchResult<TOut>>;
 
-  dag(
+  dag<
+    THandles extends Record<string, AnyTaskHandle> = Record<string, never>,
+  >(
     register: (
       subDagCtx: DagContext<TLogger>,
-    ) => void | HandleRecord | Promise<void | HandleRecord>,
+    ) => THandles | void | Promise<THandles | void>,
     config?: DagConfig,
-  ): TaskOperation<DagResult>;
+  ): TaskOperation<DagResult<THandles>>;
 }
 ```
 
@@ -839,10 +843,11 @@ operations.
 
 In Rust, `step`, `wait`, `invoke`, `run_in_child_context`,
 `wait_for_condition`, `create_callback`, `wait_for_callback`, `map`, and
-`parallel` claim their IDs when the builder is created. Combinators and
-`with_retry` claim on first poll or spawn. So T1 supplies the explicit ID when
-the operation builder is created. A task descriptor itself claims no ID during
-registration.
+`parallel` claim their IDs when the builder is created. A combinator claims
+its ID on first poll or spawn. `with_retry` claims its ID when its builder
+becomes a future, through `into_future`, `.future()`, or `.spawn()`. So T1
+supplies the explicit ID when the operation builder is created. A task
+descriptor itself claims no ID during registration.
 
 ## 5. Scheduling, trigger rules, and skips
 
