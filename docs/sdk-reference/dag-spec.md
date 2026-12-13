@@ -34,9 +34,9 @@ A task does not add a wrapper operation.
 A **task** is one named node. It has data dependencies, ordering dependencies, a
 trigger rule, an optional `runIf` predicate, and one operation.
 
-A **data dependency** is a task handle in the `deps` argument. It supplies an
-ordering edge and a result to operation callbacks when the upstream task
-succeeds.
+A **data dependency** is a task handle in the `deps` argument or in Java's
+`reads(...)` call. It supplies an ordering edge and a result to operation
+callbacks when the upstream task succeeds.
 
 An **ordering dependency** is a task handle added with `.after(...)`. It supplies
 an ordering edge only. It does not add a value to the resolved deps.
@@ -111,6 +111,7 @@ The entry point runs the graph as a child context. The child context has SubType
 
     The Rust builder requires `.name(...)`. It supports `.max_concurrency(...)`,
     `.completion(...)`, `.default_trigger_rule(...)`, and `.nesting(...)`.
+    `max_concurrency` defaults to 40 when it is omitted.
 
 The JavaScript `register` callback returns a record of handles. The record
 provides result types only. The SDK does not use it to order or identify tasks.
@@ -127,7 +128,7 @@ uses package functions because Go methods cannot declare type parameters.
     ```ts
     const result = await context.dag("diamond", (d) => {
       const fetch = d.task("fetch", [], (op) =>
-        op.step(async (): Promise<number> => 10),
+        op.step(async (_deps, _ctx): Promise<number> => 10),
       );
       return { fetch };
     });
@@ -203,8 +204,7 @@ task(name, deps, build, config?) -> TaskHandle
 `name` identifies the task. `deps` contains data dependencies. `build` selects
 one operation. `config` contains `runIf`.
 
-JavaScript has a no-deps overload. Python, Java, Go, and Rust provide their
-native no-deps forms. The effective arguments remain the same.
+Every SDK uses this one shape. `deps` may be an empty list.
 
 The builder runs once for each `task` call. It runs synchronously during that
 call. It receives only the operation builder. It does not receive resolved deps.
@@ -241,19 +241,17 @@ operation name. The descriptor must not expose a way to set another name.
 
 #### Callback argument order
 
-An operation callback receives resolved deps first when its task has data
-dependencies. A no-deps callback uses the native callback shape in TypeScript.
-Python, Java, Go, and Rust pass an empty deps object first when there are no data
-dependencies. This keeps one callback shape in those languages. The non-JS
-deps-object-first shape is pending open question 13.7.
+Every operation callback in every SDK receives resolved deps first. This also
+holds when the task has no data dependencies. A no-deps task receives an empty
+deps object. So every operation callback has one shape in every language.
 
-For example, a TypeScript step callback has these forms:
+For example, a TypeScript step callback has this form:
 
 ```ts
-type StepTaskFn<TDeps extends readonly AnyTaskHandle[], TResult> =
-  TDeps extends readonly []
-    ? (context: StepContext) => Promise<TResult>
-    : (deps: DepsMap<TDeps>, context: StepContext) => Promise<TResult>;
+type StepTaskFn<TDeps extends readonly AnyTaskHandle[], TResult> = (
+  deps: DepsMap<TDeps>,
+  context: StepContext,
+) => Promise<TResult>;
 ```
 
 #### Resolved deps access
@@ -276,12 +274,13 @@ absent value. The SDK must not supply a stale or fabricated value.
 
 **TypeScript.** `DepsMap<TDeps>` has one property per data dependency, keyed by
 the handle's task name. The property type is the dependency's result type
-unioned with `undefined`. A no-deps callback does not receive a deps object.
+unioned with `undefined`. For an empty `deps` list, `DepsMap<readonly []>` is
+the empty object type `{}`. A no-deps callback still receives the deps object.
 
 ```ts
 // fetch: TaskHandle<"fetch", number>
 const doubled = d.task("doubled", [fetch], (op) =>
-  op.step(async (deps): Promise<number> => deps.fetch! * 2),
+  op.step(async (deps, _ctx): Promise<number> => deps.fetch! * 2),
 );
 ```
 
@@ -349,7 +348,7 @@ export interface TaskOperationBuilder<
   TLogger extends DurableLogger = DurableLogger,
 > {
   step<TResult>(
-    fn: StepTaskFn<TDeps, TResult, TLogger>,
+    fn: StepTaskFn<TDeps, TResult>,
     config?: StepConfig<TResult>,
   ): TaskOperation<TResult>;
 
@@ -759,6 +758,30 @@ Python uses `after(*handles)` and `trigger_rule(rule)`. Go uses `After` and
 deps. The added edges participate in the trigger rule. A later `.triggerRule`
 call replaces the earlier rule for that task.
 
+Java also has a third chainable method:
+
+```java
+TaskHandle<T> reads(TaskHandle<?>... deps);
+```
+
+`reads(...)` adds data dependencies after the `task` call. It returns the same
+handle, like `.after(...)`, so calls can chain. A dependency added with `reads`
+is read through `Deps.get(handle)` and counts for the trigger rule exactly like
+a dependency in the `deps` argument. Only Java has `reads`.
+
+```java
+var fetch = d.task(
+        "fetch",
+        List.of(),
+        op -> op.step(Integer.class, (deps, stepContext) -> 10));
+var doubled = d.task(
+        "doubled",
+        List.of(),
+        op -> op.step(Integer.class, (deps, stepContext) ->
+                deps.get(fetch).orElseThrow() * 2))
+    .reads(fetch);
+```
+
 ### 3.4 Registration errors
 
 Registration must complete before any task starts. These errors fail the DAG
@@ -858,9 +881,10 @@ data or ordering dependency reaches a terminal state. `SUCCEEDED`, `FAILED`,
 and `SKIPPED` are terminal. `STARTED` is not terminal. A task with no
 dependencies becomes ready when registration finishes.
 
-Ready tasks run concurrently up to `maxConcurrency`. If `maxConcurrency` is not
-set, the DAG adds no concurrency limit. A native map or parallel task still
-applies its own concurrency limit.
+Ready tasks run concurrently up to `maxConcurrency`. The default is 40 when the
+DAG config omits it. This default applies to top-level and nested DAGs. An
+explicit value wins. A native map or parallel task keeps its own concurrency
+default.
 
 When several tasks become ready at the same moment, the scheduler starts them
 in registration order, up to `maxConcurrency`. If `maxConcurrency` prevents
@@ -1012,10 +1036,10 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     ```ts
     const result = await context.dag("diamond", (d) => {
       const fetch = d.task("fetch", [], (op) =>
-        op.step(async (): Promise<number> => 10),
+        op.step(async (_deps, _ctx): Promise<number> => 10),
       );
       const doubled = d.task("doubled", [fetch], (op) =>
-        op.step(async (deps): Promise<number> => deps.fetch! * 2),
+        op.step(async (deps, _ctx): Promise<number> => deps.fetch! * 2),
       );
       return { fetch, doubled };
     });
@@ -1306,27 +1330,37 @@ An SDK must not reconstruct a large `DagResult` only from per-task checkpoints
 without rerunning the body. That would give JavaScript different behavior from
 the other SDKs.
 
-This rule is an open question until the design owner confirms it. Section 13
-states the decision that is needed.
-
 ## 9. Configuration and completion
 
 ### 9.1 DAG config
 
 `DagConfig` has these fields:
 
-| Field                | Meaning                                                 |
-| -------------------- | ------------------------------------------------------- |
-| `maxConcurrency`     | Maximum number of task operations running at once       |
-| `completionConfig`   | Early-completion rules                                  |
-| `defaultTriggerRule` | Default trigger rule for tasks without an explicit rule |
-| `nesting`            | Default nesting for map and parallel tasks              |
+| Field                | Meaning                                                                    |
+| -------------------- | -------------------------------------------------------------------------- |
+| `maxConcurrency`     | Maximum number of task operations running at once. Default 40 when omitted |
+| `completionConfig`   | Early-completion rules                                                     |
+| `defaultTriggerRule` | Default trigger rule for tasks without an explicit rule                    |
+| `nesting`            | Default nesting for map and parallel tasks                                 |
 
 `nesting` uses the existing `NESTED` and `FLAT` values. A map or parallel
 operation config can override it.
 
+`maxConcurrency` defaults to 40 when the config omits it, for top-level and
+nested DAGs. An explicit value wins. Map and parallel tasks keep their own
+native defaults. DAG adds no validation of the value.
+
 Go exposes these as `DagOption` values. Rust exposes them as builder methods.
-Java uses its builder pattern. Python uses a `DagConfig` dataclass.
+Java uses its builder pattern. Python uses a `DagConfig` dataclass. The
+per-language `maxConcurrency` shapes are:
+
+| SDK    | Config shape                            |
+| ------ | --------------------------------------- |
+| JS     | `maxConcurrency?: number`               |
+| Python | `max_concurrency: Optional[int] = None` |
+| Java   | `DagConfig.builder().maxConcurrency(n)` |
+| Go     | A `DagOption` that sets the limit       |
+| Rust   | `.max_concurrency(n)`                   |
 
 ### 9.2 Completion config
 
@@ -1464,57 +1498,48 @@ Every implementation task uses the following sections:
 | T11  | Section 6.4 and each operation callback shape in section 3.2                  |
 | T12  | Sections 1, 2, 11, and the examples in section 2.2                            |
 
-## 13. Open questions
+## 13. Decisions
+
+This section records the decisions that the earlier open questions held. Each
+decision is part of this specification. No open items remain.
 
 ### 13.1 Large-result replay
 
-The rule in section 8.2 needs confirmation from the design owner. It requires
-the DAG body to run again in every SDK when the result exceeds the checkpoint
-limit. JavaScript must use the same rule. The rule includes the envelope
-schema, the terminal task statuses, `startedTaskNames`, and the precedence of
-envelope statuses over rerun outcomes. Results and errors come from the
-per-task checkpoints.
-
-The alternative is to reconstruct a large result from per-task checkpoints
-without rerunning the body in JavaScript. That alternative is not the rule in
-this specification.
+Every SDK, including JavaScript, reruns the DAG body when a result exceeds the
+checkpoint size limit. The envelope keeps every task's status, skip reason, and
+`startedTaskNames`. Results and errors come from each task's own checkpoint.
 
 ### 13.2 Trigger rule names and empty upstreams
 
-The decision documents name `ALL_SUCCESS`, `ALL_DONE`, `ALL_FAILED`, and
-`ANY_FAILED`. This specification completes the six-rule set with `ANY_SUCCESS`
-and `NONE_FAILED`. The empty-upstream table in section 5.2 also needs
-confirmation.
+The six trigger rules are `ALL_SUCCESS`, `ALL_DONE`, `ALL_FAILED`,
+`ANY_FAILED`, `ANY_SUCCESS`, and `NONE_FAILED`. The empty-upstream table in
+section 5.2 stands.
 
 ### 13.3 Default concurrency
 
-This specification leaves `maxConcurrency` unbounded when it is omitted. The
-decision documents do not set a default. The design owner should confirm this
-choice before T3.
+`maxConcurrency` defaults to 40 when it is omitted, for top-level and nested
+DAGs. An explicit value wins. Map and parallel tasks keep their native
+defaults.
 
 ### 13.4 Java dependency convenience
 
-The Java Option C sketch also showed `.reads(handle)` as a way to add data
-dependencies after `task(name, build)`. This specification uses the plan's
-`task(name, deps, build, config?)` shape only. A later task may add `.reads` as
-syntax sugar if the design owner requests it.
+Java has both the `deps` argument and `TaskHandle.reads(handle...)`. Both
+declare data dependencies, read through `Deps.get(handle)`, and count for
+trigger rules exactly like an inline dependency.
 
 ### 13.5 Cross-run task-ID conformance
 
-The current requirement format validates one execution at a time. It cannot
-compare task IDs across two independent executions. The conformance suite uses
-two scenarios with different completion orders. A later conformance change
-needs a small cross-run checker if CI must compare those histories directly.
+The conformance suite gets a generic cross-run check in the runner, in a
+separate conformance PR, and the ID-stability pair (scenarios 13-3 and 13-4)
+uses it. The conformance runner defines the check's input format.
 
 ### 13.6 Event-count assertions
 
-The current conformance runner does not implement `ExpectedEventCount`. The DAG
-requirements omit event counts. A separate conformance change can add that
-field and then add exact counts for deterministic scenarios.
+The conformance suite asserts no event counts. It does not use
+`ExpectedEventCount`.
 
-### 13.7 Non-JS deps-object-first callback shape
+### 13.7 Callback shape with no deps
 
-Section 3.2 passes a deps object first to Python, Java, Go, and Rust callbacks,
-including when the task has no data dependencies. The alternative is to use the
-native no-deps callback shape in those languages, as TypeScript does. The
-design owner must decide before T2.
+Every operation callback in every SDK takes `deps` first, including JavaScript
+and tasks with no deps. A no-deps task receives an empty deps object, and
+JavaScript has no native-shape overload.
