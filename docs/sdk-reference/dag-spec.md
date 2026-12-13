@@ -242,7 +242,8 @@ operation name. The descriptor must not expose a way to set another name.
 An operation callback receives resolved deps first when its task has data
 dependencies. A no-deps callback uses the native callback shape in TypeScript.
 Python, Java, Go, and Rust pass an empty deps object first when there are no data
-dependencies. This keeps one callback shape in those languages.
+dependencies. This keeps one callback shape in those languages. The non-JS
+deps-object-first shape is pending open question 13.7.
 
 For example, a TypeScript step callback has these forms:
 
@@ -252,6 +253,85 @@ type StepTaskFn<TDeps extends readonly AnyTaskHandle[], TResult> =
     ? (context: StepContext) => Promise<TResult>
     : (deps: DepsMap<TDeps>, context: StepContext) => Promise<TResult>;
 ```
+
+#### Resolved deps access
+
+A callback reads a data dependency result through its language's deps API. The
+API exposes the value only when that dependency is `SUCCEEDED`. A `FAILED` or
+`SKIPPED` data dependency has no value.
+
+| Language   | Read a successful dependency result | Result for `FAILED` or `SKIPPED` |
+| ---------- | ----------------------------------- | -------------------------------- |
+| TypeScript | `deps.fetch`                        | `undefined`                      |
+| Python     | `deps[fetch]`                       | Raises `KeyError`                |
+| Java       | `deps.get(fetch)`                   | Empty `Optional<T>`              |
+| Go         | `durable.Get(deps, fetch)`          | Zero value and a non-nil error   |
+| Rust       | `deps.get(&fetch)`                  | `Err(DepsError)`                 |
+
+A trigger rule can start a task with a failed or skipped data dependency. For
+example, `ALL_DONE` and `ANY_FAILED` can do this. The callback must handle the
+absent value. The SDK must not supply a stale or fabricated value.
+
+**TypeScript.** `DepsMap<TDeps>` has one property per data dependency, keyed by
+the handle's task name. The property type is the dependency's result type
+unioned with `undefined`. A no-deps callback does not receive a deps object.
+
+```ts
+// fetch: TaskHandle<"fetch", number>
+const doubled = d.task("doubled", [fetch], (op) =>
+  op.step(async (deps): Promise<number> => deps.fetch! * 2),
+);
+```
+
+**Python.** `Deps` is a read-only, handle-keyed accessor:
+
+```python
+class Deps:
+    def __getitem__(self, handle: TaskHandle[T]) -> T: ...
+```
+
+`deps[fetch]` returns the dependency result for a successful dependency. It
+raises `KeyError` when the dependency is `FAILED` or `SKIPPED`. The generic
+method signature lets a type checker infer `T` from the handle.
+
+**Java.** `Deps` exposes:
+
+```java
+<T> Optional<T> get(TaskHandle<T> handle);
+```
+
+The optional contains the result only when the dependency succeeded. It is
+empty for a `FAILED` or `SKIPPED` dependency.
+
+**Go.** `Get` is a generic package function, because Go methods cannot declare
+type parameters:
+
+```go
+func Get[T any](deps Deps, h TaskHandle[T]) (T, error)
+```
+
+`Get` returns the result and `nil` for a successful dependency. For a `FAILED`
+dependency, it returns the zero value and an error that wraps the dependency's
+native error. For a `SKIPPED` dependency, it returns the zero value and an
+`ErrTaskSkipped` error that carries the task name and skip reason.
+
+**Rust.** `Deps::get` is generic over the handle's result type:
+
+```rust
+pub enum DepsError {
+    TaskFailed { task: String, source: BoxError },
+    TaskSkipped { task: String, reason: SkipReason },
+}
+
+impl Deps {
+    pub fn get<T: Clone>(&self, handle: &TaskHandle<T>) -> Result<T, DepsError>;
+}
+```
+
+`get` returns a clone of the result for a successful dependency. It returns
+`TaskFailed` for a `FAILED` dependency and `TaskSkipped` for a `SKIPPED`
+dependency. `SkipReason` is `TRIGGER_RULE` or `RUN_IF_PREDICATE`. `DepsError`
+implements `std::error::Error`, so a callback can use `deps.get(&fetch)?`.
 
 A failed or skipped data dependency has no entry in resolved deps. A callback
 must not receive a stale or fabricated value for it.
@@ -639,6 +719,13 @@ descriptors expose their native completion, nesting, concurrency, serdes, and
 summary methods. The nested DAG descriptor exposes the DAG configuration
 methods.
 
+The `map`, `map_from_deps`, and `parallel` descriptors produce `BatchResult<O>`
+as the task result. The value stored in `DagResult` for these tasks is
+`BatchResult<O>`. This matches the native `await_batch()` and `spawn_batch()`
+output. Native `.await`, `.spawn()`, and `IntoFuture` produce `Vec<O>` for map
+and parallel instead. A DAG task keeps the full batch result, so it retains
+item statuses, counts, and errors.
+
 ### 3.3 Task config and handles
 
 `TaskConfig` contains `runIf`:
@@ -729,17 +816,51 @@ an inner DAG produces different IDs.
 T1 supplies the internal explicit-ID path. T2 constructs these IDs. Task
 operation IDs do not advance the context's counter.
 
+### 4.3 Explicit-ID operation path (T1)
+
+T1 adds an internal API that runs an existing operation under an ID supplied by
+the caller. The operation keeps its native handler, retry behavior, serdes, and
+errors. The call does not advance the context's counter. Replay finds the
+operation by the supplied ID.
+
+The covered operations and their explicit-ID behavior are:
+
+| Operation                            | Explicit-ID behavior                                                                                                                        |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Step, wait, invoke, waitForCondition | The whole operation runs under the supplied ID.                                                                                             |
+| Child context                        | The child context runs under the supplied ID.                                                                                               |
+| Map, parallel                        | Only the map or parallel container takes the supplied ID. Items and branches keep their native counter IDs inside that container.           |
+| Callback                             | The outer callback container takes the supplied ID. The wait-for-callback operation and its inner operations keep the shape in section 7.3. |
+
+For map and parallel, the container supplies the task's stable identity in
+history. The item and branch IDs remain counter-based within the container, as
+they are for native map and parallel. The same rule applies to callback's inner
+operations.
+
+In Rust, an operation claims its ID when the operation is awaited, spawned, or
+turned into a future. Rust therefore needs an explicit-ID claim path that uses
+the supplied ID at those points. A task descriptor itself does not claim an ID
+during registration.
+
 ## 5. Scheduling, trigger rules, and skips
 
 ### 5.1 Scheduler
 
-The scheduler tracks all registered tasks. It evaluates a task after all its
-data and ordering dependencies are terminal. `SUCCEEDED`, `FAILED`, and
-`SKIPPED` are terminal. `STARTED` is not terminal.
+The scheduler tracks all registered tasks. A task becomes ready when its last
+data or ordering dependency reaches a terminal state. `SUCCEEDED`, `FAILED`,
+and `SKIPPED` are terminal. `STARTED` is not terminal. A task with no
+dependencies becomes ready when registration finishes.
 
 Ready tasks run concurrently up to `maxConcurrency`. If `maxConcurrency` is not
 set, the DAG adds no concurrency limit. A native map or parallel task still
 applies its own concurrency limit.
+
+When several tasks become ready at the same moment, the scheduler starts them
+in registration order, up to `maxConcurrency`. If `maxConcurrency` prevents
+some of them from starting, the remaining tasks start in registration order as
+slots become available. The start events of tasks that become ready together
+follow registration order and are part of the contract. The completion order of
+concurrent tasks is not part of the contract.
 
 A failed task does not stop independent tasks. The scheduler drains all work
 that can still run. A default DAG therefore runs every task whose trigger rule
@@ -833,8 +954,28 @@ outcome counts can be less than `totalCount` after early completion.
 order. A `STARTED` outcome appears only in the per-task result collection.
 
 `throwIfError()` throws the first failed task's native error in registration
-order. It returns normally when no task failed. Skips and `STARTED` outcomes do
-not make it throw.
+order. When no task failed and `completionReason` is
+`CUSTOM_COMPLETION_FAILED`, it throws the DAG completion error described below.
+It returns normally in every other case. Skips and `STARTED` outcomes do not
+make it throw.
+
+A custom completion predicate can mark the DAG as failed without failing any
+task. Native map and parallel surface this case with a batch completion error.
+DAG uses its own completion error:
+
+| SDK    | DAG completion error     |
+| ------ | ------------------------ |
+| JS     | `DagCompletionError`     |
+| Python | `DagCompletionError`     |
+| Java   | `DagCompletionException` |
+| Go     | `DagCompletionError`     |
+| Rust   | `DagCompletionError`     |
+
+The error carries `completionReason`, which is `CUSTOM_COMPLETION_FAILED`.
+Java uses the `Exception` suffix, as section 3.4 requires. The SDK reconstructs
+this error from the checkpointed `completionReason`. The checkpoint does not
+store it as a separate task error. A completed DAG replays `completionReason`
+from its DAG checkpoint, and `throwIfError()` constructs the same error.
 
 ### 6.3 Completion reasons
 
@@ -849,8 +990,10 @@ The completion reasons are:
 | `CUSTOM_COMPLETION_SUCCEEDED` | `shouldComplete` stopped the scheduler with success        |
 | `CUSTOM_COMPLETION_FAILED`    | `shouldComplete` stopped the scheduler with failure        |
 
-`COMPLETED_WITH_FAILURES` does not throw by itself. An empty DAG returns
-`ALL_COMPLETED`, with all counts equal to zero.
+`COMPLETED_WITH_FAILURES` does not throw by itself. `CUSTOM_COMPLETION_FAILED`
+does not require a failed task. `throwIfError()` throws the DAG completion
+error for that reason even when every task succeeded or was skipped. An empty
+DAG returns `ALL_COMPLETED`, with all counts equal to zero.
 
 ### 6.4 Per-language access
 
@@ -1009,16 +1152,72 @@ The nested task result is a `DagResult`.
 
 ### 8.1 Normal result
 
-The DAG container checkpoints a serialized `DagResult`. The logical payload
-contains:
+The DAG container checkpoints a serialized `DagResult`. The payload has this
+JSON schema:
 
-- one outcome per started or skipped task;
-- `successCount`, `failureCount`, `skippedCount`, and `totalCount`;
-- `completionReason`.
+```json
+{
+  "tasks": [
+    {
+      "name": "fetch",
+      "status": "SUCCEEDED",
+      "resultKind": "plain",
+      "result": 10
+    },
+    {
+      "name": "charge",
+      "status": "FAILED",
+      "error": {
+        "errorType": "StepError",
+        "errorMessage": "card declined",
+        "errorData": null,
+        "stackTrace": ["..."]
+      }
+    },
+    {
+      "name": "refund",
+      "status": "SKIPPED",
+      "skipReason": "TRIGGER_RULE"
+    },
+    {
+      "name": "enrich",
+      "status": "STARTED"
+    }
+  ],
+  "successCount": 1,
+  "failureCount": 1,
+  "skippedCount": 1,
+  "totalCount": 4,
+  "completionReason": "MIN_SUCCESSFUL_REACHED"
+}
+```
 
-A task outcome includes its name, status, and the result, error, or skip reason
-that applies. The serialized payload must preserve native result and error
-types through the SDK's serdes.
+The `tasks` array is in registration order. It has one entry per task that
+started or was skipped. A task that never started has no entry.
+
+The entry fields are:
+
+- `name`, a string;
+- `status`, one of `SUCCEEDED`, `FAILED`, `SKIPPED`, or `STARTED`;
+- `resultKind`, required for `SUCCEEDED`, one of `plain`, `map`, `parallel`, or
+    `dag`;
+- `result`, required for `SUCCEEDED`, the serialized result or `null` for a
+    void operation;
+- `error`, required for `FAILED`, the serialized native error;
+- `skipReason`, required for `SKIPPED`, one of `TRIGGER_RULE` or
+    `RUN_IF_PREDICATE`.
+
+`resultKind` tells the SDK how to deserialize `result`. `plain` is the native
+operation result. `map` and `parallel` are the serialized `BatchResult`. `dag`
+is a serialized `DagResult` using this schema. The error object has
+`errorType` (string or null), `errorMessage` (string or null), `errorData`
+(string or null), and `stackTrace` (an array of strings or null). Each SDK maps
+these fields to its native error type.
+
+The top-level fields are `successCount`, `failureCount`, `skippedCount`, and
+`totalCount`, all non-negative integers, and `completionReason`, one of the
+strings in section 6.3. The serialized payload must preserve native result and
+error types through the SDK's serdes.
 
 A completed DAG replays from this checkpoint without running `register`.
 
@@ -1027,11 +1226,38 @@ A completed DAG replays from this checkpoint without running `register`.
 The checkpoint size limit is the SDK's existing checkpoint limit.
 
 When the serialized `DagResult` exceeds that limit, the DAG checkpoint stores an
-SDK-owned envelope instead of the per-task outcomes. The envelope contains:
+SDK-owned envelope instead of the per-task results and errors. The envelope has
+this JSON schema:
 
-- `successCount`, `failureCount`, `skippedCount`, and `totalCount`;
-- `completionReason`;
-- the names of tasks whose status is `STARTED`.
+```json
+{
+  "tasks": [
+    { "name": "fetch", "status": "SUCCEEDED" },
+    { "name": "charge", "status": "FAILED" },
+    {
+      "name": "refund",
+      "status": "SKIPPED",
+      "skipReason": "TRIGGER_RULE"
+    }
+  ],
+  "startedTaskNames": ["enrich"],
+  "successCount": 1,
+  "failureCount": 1,
+  "skippedCount": 1,
+  "totalCount": 4,
+  "completionReason": "MIN_SUCCESSFUL_REACHED"
+}
+```
+
+The `tasks` array has one entry for every terminal task, in registration order.
+It records `name` and `status`, plus `skipReason` for a skipped task. It does
+not contain `result`, `error`, or `resultKind`. A failed task's error is read
+from its own operation checkpoint during replay.
+
+`startedTaskNames` contains the names of tasks whose status is `STARTED`, in
+registration order. The field is present even when it is empty, and its
+presence identifies the envelope. A task that never started appears in neither
+`tasks` nor `startedTaskNames`.
 
 The checkpoint also requests child replay, using the SDK's existing
 `ReplayChildren` mechanism or its equivalent.
@@ -1041,14 +1267,28 @@ SDK runs `register` and the scheduler again. Each task operation reads its own
 checkpoint instead of running its body. Tasks with no operation checkpoint
 recompute their skip state from the deterministic registration and predicates.
 
-The envelope overrides the values computed by the rerun:
+The SDK then builds the `DagResult` from the envelope, not from the rerun's
+outcomes:
 
-- the envelope counts replace the computed counts;
-- the envelope `completionReason` replaces the computed reason;
-- the envelope `STARTED` names replace the computed `STARTED` set.
+1. The envelope counts and `completionReason` replace the computed counts and
+    reason.
+1. For each entry in the envelope's `tasks`, the status and skip reason come
+    from the envelope. A `SUCCEEDED` task's result comes from that task's own
+    operation checkpoint. A `FAILED` task's error comes from its own operation
+    checkpoint. Registration supplies the task kind, so the SDK can deserialize
+    the result without a `resultKind` field in the envelope.
+1. Each name in `startedTaskNames` has status `STARTED`. It keeps that status
+    even when its operation checkpoint finished during the original run. It has
+    no result or error.
+1. A task absent from the envelope has no outcome. It stays absent even when
+    the rerun computes an outcome for it. For example, a rerun can finish a
+    `STARTED` operation and then start a downstream task. The downstream task
+    has no envelope entry, so the `DagResult` omits it.
 
-These overrides preserve early completion. A replay after early completion
-returns the same `STARTED` set and the same never-started omissions.
+These rules preserve early completion and the never-started omissions. They
+also make the large-result guarantee hold. Every terminal status and skip
+reason is in the envelope. Every successful result and failed error is in the
+task's own checkpoint. The envelope does not need to duplicate those payloads.
 
 An SDK must not reconstruct a large `DagResult` only from per-task checkpoints
 without rerunning the body. That would give JavaScript different behavior from
@@ -1087,8 +1327,9 @@ Java uses its builder pattern. Python uses a `DagConfig` dataclass.
     parallel.
 
 `shouldComplete` is mutually exclusive with the threshold fields. The existing
-SDK validation rules apply. For example, `minSuccessful` must be at least one,
-and a failure percentage must be in the SDK's accepted range.
+SDK validation rules apply to each field. The SDKs do not share one validation
+range. For example, JavaScript accepts `minSuccessful: 0`. DAG adds no
+validation rule.
 
 A DAG without `completionConfig` drains all runnable tasks. Its completion
 reason is `ALL_COMPLETED` when no task failed, or `COMPLETED_WITH_FAILURES` when
@@ -1098,18 +1339,57 @@ The scheduler evaluates a configured completion rule after each task becomes
 terminal. A rule can complete the DAG before all tasks start. Then the scheduler
 starts no new tasks.
 
-For a custom predicate, the progress snapshot contains:
+For a custom predicate, the scheduler passes a DAG-specific completion
+snapshot. Native map and parallel completion status types are not reused. Those
+types count successful and failed items only, and cannot represent skipped or
+started tasks.
 
-- `successCount`;
-- `failureCount`;
-- `completedCount`;
-- `totalCount`;
-- `allItemsRegistered`.
+The TypeScript shape is:
 
-`completedCount` includes successful, failed, and skipped tasks.
-`totalCount` is the number of registered tasks. `allItemsRegistered` is true
-after registration finishes. The predicate must be deterministic and must not
-start durable operations.
+```ts
+interface DagCompletionSnapshot {
+  readonly successCount: number;
+  readonly failureCount: number;
+  readonly skippedCount: number;
+  readonly startedCount: number;
+  readonly totalCount: number;
+  readonly taskStatuses: Readonly<Record<string, TaskStatus>>;
+}
+```
+
+The counts have these meanings:
+
+- `successCount`, `failureCount`, and `skippedCount` count tasks in those
+    terminal states;
+- `startedCount` counts tasks that are running at the evaluation point;
+- `totalCount` counts all registered tasks.
+
+`taskStatuses` has one entry for every task that has a status at the evaluation
+point, including `STARTED` tasks. A task that never started is absent. The SDK
+builds the JavaScript object with `Object.create(null)`, so every valid task
+name is an ordinary key.
+
+The per-language snapshot types are:
+
+| SDK    | Snapshot type           | Per-task status access                          |
+| ------ | ----------------------- | ----------------------------------------------- |
+| JS     | `DagCompletionSnapshot` | `taskStatuses[taskName]`                        |
+| Python | `DagCompletionSnapshot` | `task_statuses[task_name]`                      |
+| Java   | `DagCompletionSnapshot` | `taskStatuses().get(taskName)`                  |
+| Go     | `DagCompletionSnapshot` | `TaskStatuses[taskName]`                        |
+| Rust   | `DagCompletionSnapshot` | `task_status(task_name)`, returning an `Option` |
+
+Python uses the field names `success_count`, `failure_count`, `skipped_count`,
+`started_count`, `total_count`, and `task_statuses`. Go uses the exported field
+names `SuccessCount`, `FailureCount`, `SkippedCount`, `StartedCount`,
+`TotalCount`, and `TaskStatuses`. Rust uses the same snake_case fields as
+Python and exposes `task_status`. Java exposes the TypeScript field names as
+record accessors.
+
+`shouldComplete` returns the SDK's native completion decision type. A
+completing decision with success sets `CUSTOM_COMPLETION_SUCCEEDED`. A
+completing decision with failure sets `CUSTOM_COMPLETION_FAILED`. The predicate
+must be deterministic and must not start durable operations.
 
 ### 9.3 Early completion outcomes
 
@@ -1157,20 +1437,20 @@ applies while `dag` is unexported.
 
 Every implementation task uses the following sections:
 
-| Task | Required sections                                                    |
-| ---- | -------------------------------------------------------------------- |
-| T1   | Section 4.2 for explicit IDs; section 7 for native operation history |
-| T2   | Sections 2, 3, 4, and 10                                             |
-| T3   | Sections 5.1, 5.4, 6, 7.1, 7.2, 8.1, and 9.1                         |
-| T4   | Sections 3.3, 5.1, and 6.3                                           |
-| T5   | Sections 5.2, 5.3, 6.1, and 6.2                                      |
-| T6   | Sections 3.2, 7.2, and 8                                             |
-| T7   | Sections 3.2, 7.2, and 9.1                                           |
-| T8   | Sections 3.2 and 7.3                                                 |
-| T9   | Sections 3.2, 3.4, 4.2, 7.4, and 10                                  |
-| T10  | Sections 6.1, 6.3, 8.2, and 9                                        |
-| T11  | Section 6.4 and each operation callback shape in section 3.2         |
-| T12  | Sections 1, 2, 11, and the examples in section 2.2                   |
+| Task | Required sections                                                             |
+| ---- | ----------------------------------------------------------------------------- |
+| T1   | Sections 4.2 and 4.3 for explicit IDs; section 7 for native operation history |
+| T2   | Sections 2, 3, 4, and 10                                                      |
+| T3   | Sections 5.1, 5.4, 6, 7.1, 7.2, 8.1, and 9.1                                  |
+| T4   | Sections 3.3, 5.1, and 6.3                                                    |
+| T5   | Sections 5.2, 5.3, 6.1, and 6.2                                               |
+| T6   | Sections 3.2, 7.2, and 8                                                      |
+| T7   | Sections 3.2, 7.2, and 9.1                                                    |
+| T8   | Sections 3.2 and 7.3                                                          |
+| T9   | Sections 3.2, 3.4, 4.2, 7.4, and 10                                           |
+| T10  | Sections 6.1, 6.3, 8.2, and 9                                                 |
+| T11  | Section 6.4 and each operation callback shape in section 3.2                  |
+| T12  | Sections 1, 2, 11, and the examples in section 2.2                            |
 
 ## 13. Open questions
 
@@ -1178,8 +1458,10 @@ Every implementation task uses the following sections:
 
 The rule in section 8.2 needs confirmation from the design owner. It requires
 the DAG body to run again in every SDK when the result exceeds the checkpoint
-limit. JavaScript must use the same rule. The envelope counts,
-`completionReason`, and `STARTED` names override the rerun values.
+limit. JavaScript must use the same rule. The rule includes the envelope
+schema, the terminal task statuses, `startedTaskNames`, and the precedence of
+envelope statuses over rerun outcomes. Results and errors come from the
+per-task checkpoints.
 
 The alternative is to reconstruct a large result from per-task checkpoints
 without rerunning the body in JavaScript. That alternative is not the rule in
@@ -1217,3 +1499,10 @@ needs a small cross-run checker if CI must compare those histories directly.
 The current conformance runner does not implement `ExpectedEventCount`. The DAG
 requirements omit event counts. A separate conformance change can add that
 field and then add exact counts for deterministic scenarios.
+
+### 13.7 Non-JS deps-object-first callback shape
+
+Section 3.2 passes a deps object first to Python, Java, Go, and Rust callbacks,
+including when the task has no data dependencies. The alternative is to use the
+native no-deps callback shape in those languages, as TypeScript does. The
+design owner must decide before T2.
