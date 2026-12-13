@@ -837,10 +837,12 @@ history. The item and branch IDs remain counter-based within the container, as
 they are for native map and parallel. The same rule applies to callback's inner
 operations.
 
-In Rust, an operation claims its ID when the operation is awaited, spawned, or
-turned into a future. Rust therefore needs an explicit-ID claim path that uses
-the supplied ID at those points. A task descriptor itself does not claim an ID
-during registration.
+In Rust, `step`, `wait`, `invoke`, `run_in_child_context`,
+`wait_for_condition`, `create_callback`, `wait_for_callback`, `map`, and
+`parallel` claim their IDs when the builder is created. Combinators and
+`with_retry` claim on first poll or spawn. So T1 supplies the explicit ID when
+the operation builder is created. A task descriptor itself claims no ID during
+registration.
 
 ## 5. Scheduling, trigger rules, and skips
 
@@ -1266,6 +1268,10 @@ On replay, every SDK runs the DAG body again. This rule includes JavaScript. The
 SDK runs `register` and the scheduler again. Each task operation reads its own
 checkpoint instead of running its body. Tasks with no operation checkpoint
 recompute their skip state from the deterministic registration and predicates.
+The scheduler starts no task that the envelope does not record as terminal or
+list in `startedTaskNames`. A `STARTED` task's operation can finish during the
+rerun. Its downstream tasks do not start, even when that completion makes them
+ready.
 
 The SDK then builds the `DagResult` from the envelope, not from the rerun's
 outcomes:
@@ -1281,9 +1287,10 @@ outcomes:
     even when its operation checkpoint finished during the original run. It has
     no result or error.
 1. A task absent from the envelope has no outcome. It stays absent even when
-    the rerun computes an outcome for it. For example, a rerun can finish a
-    `STARTED` operation and then start a downstream task. The downstream task
-    has no envelope entry, so the `DagResult` omits it.
+    the rerun computes a skip state for it. For example, the envelope records
+    `enrich` in `startedTaskNames`, and `notify` depends on `enrich`. The
+    `enrich` operation finishes during the rerun. `notify` is absent from the
+    envelope, so the scheduler does not start it, and the `DagResult` omits it.
 
 These rules preserve early completion and the never-started omissions. They
 also make the large-result guarantee hold. Every terminal status and skip
