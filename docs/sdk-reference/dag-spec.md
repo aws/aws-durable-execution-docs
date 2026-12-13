@@ -963,9 +963,9 @@ A task outcome has these fields:
 
 `STARTED` means that the task was running when early completion ended the DAG.
 A task that never started has no outcome. A skipped task has an outcome even
-though it has no operation checkpoint. Only the field for the task's status is
-present: `result` for `SUCCEEDED`, `error` for `FAILED`, and `skipReason` for
-`SKIPPED`.
+though it has no operation checkpoint. `name` and `status` are always present.
+Only the status-dependent field is present: `result` for `SUCCEEDED`, `error`
+for `FAILED`, and `skipReason` for `SKIPPED`.
 
 ### 6.2 Common result members
 
@@ -984,7 +984,8 @@ never-started tasks do not count as successes, failures, or skips. So the three
 outcome counts can be less than `totalCount` after early completion.
 
 `succeeded()`, `failed()`, and `skipped()` return task outcomes in registration
-order. A `STARTED` outcome appears only in the per-task result collection. Read
+order. Each outcome includes the task name. A `STARTED` outcome appears only in
+the per-task result collection. Read
 that collection with `result.tasks[name]` in TypeScript,
 `result.results[name]` in Python, `result.getTask(name, type)` in Java,
 `durable.TaskByName[T](result, name)` in Go, or `result.task(name)` in Rust.
@@ -1062,12 +1063,16 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     type SkipReason = "TRIGGER_RULE" | "RUN_IF_PREDICATE";
 
     interface TaskExecution<T> {
+      readonly name: string;
       readonly status: TaskStatus;
       readonly result: T | undefined;
-      readonly error: Error | undefined;
+      readonly error: DurableOperationError | undefined;
       readonly skipReason: SkipReason | undefined;
     }
     ```
+
+    `error` holds the native operation error as a `DurableOperationError`, the
+    base class of every operation error.
 
     The runtime object is `DagResult<THandles>`:
 
@@ -1109,11 +1114,16 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     ```python
     @dataclass(frozen=True)
     class TaskExecution(Generic[T]):
+        name: str
         status: TaskStatus
         result: T | None
-        error: BaseException | None
+        error: DurableOperationError | None
         skip_reason: SkipReason | None
     ```
+
+    `DurableOperationError` is the base class of `StepError`, `InvokeError`,
+    `ChildContextError`, and the other operation errors. It derives from
+    `DurableExecutionsError`, the base class of all SDK exceptions.
 
     `TaskStatus` and `SkipReason` are string enums with the values in section
     6.1. `DagResult.results` is a `dict[str, TaskExecution]`. A missing key
@@ -1134,11 +1144,16 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
 
     ```java
     public record TaskExecution<T>(
+            String name,
             TaskStatus status,
             Optional<T> result,
-            Optional<Throwable> error,
+            Optional<DurableOperationException> error,
             Optional<SkipReason> skipReason) {}
     ```
+
+    `DurableOperationException` is in `software.amazon.lambda.durable.exception`.
+    It is the base class of `StepException`, `InvokeException`,
+    `ChildContextFailedException`, and the other operation exceptions.
 
     `getTask` returns an empty optional only when the task never started:
 
@@ -1164,6 +1179,7 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
 
     ```go
     type TaskExecution[T any] struct {
+        Name       string
         Status     TaskStatus
         Result     T
         Err        error
@@ -1175,11 +1191,14 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
 
     `TaskByName` returns `false` only when the task never started. It returns
     `true` for a `STARTED` task. `Result` is the zero value unless the task
-    succeeded. `Err` is nil unless the task failed. `SkipReason` is the zero
-    value unless the task was skipped. `TaskStatus` and `SkipReason` use the
-    values in section 6.1. `DagResult` also exposes `Succeeded()`, `Failed()`,
-    `Skipped()`, `SuccessCount()`, `FailureCount()`, `SkippedCount()`,
-    `TotalCount()`, `CompletionReason()`, and `ThrowIfError() error`.
+    succeeded. `Err` is nil unless the task failed. For a failed task, `Err`
+    holds the native operation error, such as `*StepError`, `*InvokeError`, or
+    `*ChildContextError`. `errors.As` also matches every operation error as
+    `*durable.OperationError`. `SkipReason` is the zero value unless the task
+    was skipped. `TaskStatus` and `SkipReason` use the values in section 6.1.
+    `DagResult` also exposes `Succeeded()`, `Failed()`, `Skipped()`,
+    `SuccessCount()`, `FailureCount()`, `SkippedCount()`, `TotalCount()`,
+    `CompletionReason()`, and `ThrowIfError() error`.
 
 === "Rust"
 
@@ -1191,9 +1210,10 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
 
     ```rust
     pub struct TaskExecution<T> {
+        pub name: String,
         pub status: TaskStatus,
         pub result: Option<T>,
-        pub error: Option<BoxError>,
+        pub error: Option<OperationError>,
         pub skip_reason: Option<SkipReason>,
     }
 
@@ -1207,10 +1227,10 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     abandoned. `result`, `error`, and `skip_reason` are `Some` only for
     `Succeeded`, `Failed`, and `Skipped`, respectively. `T` follows the SDK's
     serdes convention and implements `DeserializeOwned`. The task error uses
-    `BoxError`, like other Rust operation errors. `TaskStatus` uses
-    `Succeeded`, `Failed`, `Skipped`, and `Started`. `SkipReason` uses
-    `TriggerRule` and `RunIfPredicate`. `DagResult` also exposes
-    `succeeded()`, `failed()`, `skipped()`, `success_count()`,
+    `OperationError`, the error type that every Rust operation future returns.
+    `TaskStatus` uses `Succeeded`, `Failed`, `Skipped`, and `Started`.
+    `SkipReason` uses `TriggerRule` and `RunIfPredicate`. `DagResult` also
+    exposes `succeeded()`, `failed()`, `skipped()`, `success_count()`,
     `failure_count()`, `skipped_count()`, `total_count()`,
     `completion_reason()`, and `throw_if_error()`.
 
