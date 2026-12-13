@@ -963,7 +963,9 @@ A task outcome has these fields:
 
 `STARTED` means that the task was running when early completion ended the DAG.
 A task that never started has no outcome. A skipped task has an outcome even
-though it has no operation checkpoint.
+though it has no operation checkpoint. Only the field for the task's status is
+present: `result` for `SUCCEEDED`, `error` for `FAILED`, and `skipReason` for
+`SKIPPED`.
 
 ### 6.2 Common result members
 
@@ -982,7 +984,10 @@ never-started tasks do not count as successes, failures, or skips. So the three
 outcome counts can be less than `totalCount` after early completion.
 
 `succeeded()`, `failed()`, and `skipped()` return task outcomes in registration
-order. A `STARTED` outcome appears only in the per-task result collection.
+order. A `STARTED` outcome appears only in the per-task result collection. Read
+that collection with `result.tasks[name]` in TypeScript,
+`result.results[name]` in Python, `result.getTask(name, type)` in Java,
+`durable.TaskByName[T](result, name)` in Go, or `result.task(name)` in Rust.
 
 `throwIfError()` throws the first failed task's native error in registration
 order. When no task failed and `completionReason` is
@@ -1049,6 +1054,21 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     result.tasks["other"]?.result; // unknown
     ```
 
+    Each task entry is a `TaskExecution<T>`:
+
+    ```ts
+    type TaskStatus = "SUCCEEDED" | "FAILED" | "SKIPPED" | "STARTED";
+
+    type SkipReason = "TRIGGER_RULE" | "RUN_IF_PREDICATE";
+
+    interface TaskExecution<T> {
+      readonly status: TaskStatus;
+      readonly result: T | undefined;
+      readonly error: Error | undefined;
+      readonly skipReason: SkipReason | undefined;
+    }
+    ```
+
     The runtime object is `DagResult<THandles>`:
 
     ```ts
@@ -1072,8 +1092,10 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     ```
 
     The SDK builds `tasks` with `Object.create(null)`. So task names such as
-    `__proto__` and `constructor` are ordinary keys. The SDK does not expose
-    `getResult`, `getStatus`, or a `results` map.
+    `__proto__` and `constructor` are ordinary keys. A task that never started
+    has no key. `result`, `error`, and `skipReason` are `undefined` unless the
+    status is `SUCCEEDED`, `FAILED`, or `SKIPPED`, respectively. The SDK
+    exposes task outcomes only through `tasks`.
 
 === "Python"
 
@@ -1082,42 +1104,113 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     execution = result.results["merge"]
     ```
 
-    `DagResult.results` is a `dict[str, TaskExecution]`. The result also exposes
-    `success_count`, `failure_count`, `skipped_count`, `total_count`,
-    `completion_reason`, `succeeded()`, `failed()`, `skipped()`, and
-    `throw_if_error()`.
+    `TaskExecution` is:
+
+    ```python
+    @dataclass(frozen=True)
+    class TaskExecution(Generic[T]):
+        status: TaskStatus
+        result: T | None
+        error: BaseException | None
+        skip_reason: SkipReason | None
+    ```
+
+    `TaskStatus` and `SkipReason` are string enums with the values in section
+    6.1. `DagResult.results` is a `dict[str, TaskExecution]`. A missing key
+    means the task never started. `result`, `error`, and `skip_reason` are
+    `None` unless the status is `SUCCEEDED`, `FAILED`, or `SKIPPED`,
+    respectively. The result also exposes `success_count`, `failure_count`,
+    `skipped_count`, `total_count`, `completion_reason`, `succeeded()`,
+    `failed()`, `skipped()`, and `throw_if_error()`.
 
 === "Java"
 
     ```java
-    Optional<Integer> value = result.getResult("merge", Integer.class);
+    Optional<TaskExecution<Integer>> execution =
+        result.getTask("merge", Integer.class);
     ```
 
-    `getResult(String, Class<T>)` returns an empty optional when the task did
-    not succeed or has no outcome. Java also exposes `succeeded()`, `failed()`,
-    `skipped()`, `successCount()`, `failureCount()`, `skippedCount()`,
-    `totalCount()`, `completionReason()`, and `throwIfError()`. A `TypeToken<T>`
-    overload supports generic result types.
+    `TaskExecution` is:
+
+    ```java
+    public record TaskExecution<T>(
+            TaskStatus status,
+            Optional<T> result,
+            Optional<Throwable> error,
+            Optional<SkipReason> skipReason) {}
+    ```
+
+    `getTask` returns an empty optional only when the task never started:
+
+    ```java
+    <T> Optional<TaskExecution<T>> getTask(String name, Class<T> type);
+    <T> Optional<TaskExecution<T>> getTask(String name, TypeToken<T> type);
+    ```
+
+    A `STARTED` task returns a present `TaskExecution` whose three optional
+    fields are empty. `TaskStatus` uses `SUCCEEDED`, `FAILED`, `SKIPPED`, and
+    `STARTED`. `SkipReason` uses `TRIGGER_RULE` and `RUN_IF_PREDICATE`. Java
+    also exposes `succeeded()`, `failed()`, `skipped()`, `successCount()`,
+    `failureCount()`, `skippedCount()`, `totalCount()`, `completionReason()`,
+    and `throwIfError()`.
 
 === "Go"
 
     ```go
-    value, ok := durable.ResultByName[int](result, "merge")
+    execution, ok := durable.TaskByName[int](result, "merge")
     ```
 
-    `ResultByName` returns the value and `true` only for a successful task.
-    `DagResult` also exposes `Succeeded()`, `Failed()`, `Skipped()`,
-    `SuccessCount()`, `FailureCount()`, `SkippedCount()`, `TotalCount()`,
-    `CompletionReason()`, and `ThrowIfError() error`.
+    `TaskExecution` and `TaskByName` are:
+
+    ```go
+    type TaskExecution[T any] struct {
+        Status     TaskStatus
+        Result     T
+        Err        error
+        SkipReason SkipReason
+    }
+
+    func TaskByName[T any](res *DagResult, name string) (TaskExecution[T], bool)
+    ```
+
+    `TaskByName` returns `false` only when the task never started. It returns
+    `true` for a `STARTED` task. `Result` is the zero value unless the task
+    succeeded. `Err` is nil unless the task failed. `SkipReason` is the zero
+    value unless the task was skipped. `TaskStatus` and `SkipReason` use the
+    values in section 6.1. `DagResult` also exposes `Succeeded()`, `Failed()`,
+    `Skipped()`, `SuccessCount()`, `FailureCount()`, `SkippedCount()`,
+    `TotalCount()`, `CompletionReason()`, and `ThrowIfError() error`.
 
 === "Rust"
 
     ```rust
-    let value: Option<i32> = result.get::<i32>("merge");
+    let execution: Option<TaskExecution<i32>> = result.task("merge");
     ```
 
-    `get` returns `Some(value)` only for a successful task. `DagResult` also
-    exposes `succeeded()`, `failed()`, `skipped()`, `success_count()`,
+    `TaskExecution` and the `DagResult::task` accessor are:
+
+    ```rust
+    pub struct TaskExecution<T> {
+        pub status: TaskStatus,
+        pub result: Option<T>,
+        pub error: Option<BoxError>,
+        pub skip_reason: Option<SkipReason>,
+    }
+
+    impl DagResult {
+        pub fn task<T: DeserializeOwned>(&self, name: &str) -> Option<TaskExecution<T>>;
+    }
+    ```
+
+    `task` returns `None` only when the task never started. It returns `Some`
+    with `TaskStatus::Started` for a running task that early completion
+    abandoned. `result`, `error`, and `skip_reason` are `Some` only for
+    `Succeeded`, `Failed`, and `Skipped`, respectively. `T` follows the SDK's
+    serdes convention and implements `DeserializeOwned`. The task error uses
+    `BoxError`, like other Rust operation errors. `TaskStatus` uses
+    `Succeeded`, `Failed`, `Skipped`, and `Started`. `SkipReason` uses
+    `TriggerRule` and `RunIfPredicate`. `DagResult` also exposes
+    `succeeded()`, `failed()`, `skipped()`, `success_count()`,
     `failure_count()`, `skipped_count()`, `total_count()`,
     `completion_reason()`, and `throw_if_error()`.
 
@@ -1508,6 +1601,8 @@ decision is part of this specification. No open items remain.
 Every SDK, including JavaScript, reruns the DAG body when a result exceeds the
 checkpoint size limit. The envelope keeps every task's status, skip reason, and
 `startedTaskNames`. Results and errors come from each task's own checkpoint.
+Each SDK exposes one per-task outcome lookup. It distinguishes `STARTED` from a
+task that never started.
 
 ### 13.2 Trigger rule names and empty upstreams
 
