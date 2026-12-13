@@ -798,11 +798,29 @@ operation with no task operation events:
 | Builder called two operation methods          | `DagTaskOperationError`, reason `MULTIPLE` |
 | Builder returned another builder's descriptor | `DagTaskOperationError`, reason `FOREIGN`  |
 
+Every DAG error is also an operation error. This rule covers each registration
+error above, `DagPredicateError`, and `DagCompletionError`. The following table
+names the operation error base for each DAG error:
+
+| DAG error                   | JavaScript base         | Python base             | Java base                   | Go `errors.As` target     | Rust value       |
+| --------------------------- | ----------------------- | ----------------------- | --------------------------- | ------------------------- | ---------------- |
+| `DagInvalidTaskNameError`   | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagDuplicateTaskError`     | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagForeignDependencyError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagUnknownDependencyError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagCycleError`             | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagTaskOperationError`     | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagPredicateError`         | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagCompletionError`        | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+
 Java appends `Exception` to exception type names. Go returns the corresponding
-error values. Rust returns the corresponding error variants.
+error values. Each Go value matches `*durable.OperationError` through
+`errors.As`. Rust returns the corresponding `OperationError` value. Its
+`OperationErrorKind` identifies the DAG error.
 
 The SDK must reconstruct these error types from checkpoints. A nested DAG
-registration error fails the nested task with the original error type.
+registration or predicate error fails the nested task with the original error
+type.
 
 ## 4. Task names and IDs
 
@@ -932,7 +950,8 @@ skip reason `RUN_IF_PREDICATE`. Its operation does not start.
 
 If `runIf` throws, the DAG aborts with `DagPredicateError`. The task gets no
 terminal state. The scheduler starts no more tasks. The DAG container records
-the failure. Compensation tasks must not run because of this abort.
+the failure. Compensation tasks must not run because of this abort. A nested
+DAG reports `DagPredicateError` as the failed nested task's error.
 
 A throwing predicate is a deterministic code error. It is not a failed task
 outcome. So the DAG does not convert it to `COMPLETED_WITH_FAILURES`.
@@ -1077,16 +1096,18 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     The runtime object is `DagResult<THandles>`:
 
     ```ts
+    type ResultOf<H> = H extends TaskHandle<string, infer R> ? R : never;
+
     interface DagResult<
       THandles extends Record<string, AnyTaskHandle> = Record<string, never>,
     > {
       readonly tasks: {
         readonly [K in keyof THandles]?: TaskExecution<ResultOf<THandles[K]>>;
-      } & Readonly<Record<string, TaskExecution | undefined>>;
+      } & Readonly<Record<string, TaskExecution<unknown> | undefined>>;
 
-      succeeded(): TaskExecution[];
-      failed(): TaskExecution[];
-      skipped(): TaskExecution[];
+      succeeded(): TaskExecution<unknown>[];
+      failed(): TaskExecution<unknown>[];
+      skipped(): TaskExecution<unknown>[];
       readonly successCount: number;
       readonly failureCount: number;
       readonly skippedCount: number;
@@ -1268,8 +1289,8 @@ rules. `nesting` controls whether those child contexts are checkpointed or
 virtual. The DAG scheduler does not add another wrapper around them.
 
 A child context failure is recorded as `ChildContextError`, as it is for a
-standalone child context. A nested DAG registration error retains its original
-error type.
+standalone child context. A nested DAG registration or predicate error is an
+operation error and retains its original DAG error type.
 
 ### 7.3 Callback task
 
@@ -1566,14 +1587,19 @@ checkpoint in progress. Its `DagResult` status is still `STARTED`.
 ## 10. Error behavior
 
 Registration and predicate errors fail the DAG operation. They do not produce a
-successful `DagResult`.
+successful `DagResult` for that DAG.
+
+A nested DAG is also a task operation in its parent DAG. A nested registration
+or predicate error fails that task. The task error keeps the original DAG error
+type. Section 3.4 makes each DAG error an operation error. So the parent task's
+`error` field can hold the original DAG error.
 
 Task operation errors are task outcomes. They do not fail the DAG operation
 when the scheduler can return a `DagResult`. The caller chooses whether to call
 `throwIfError()`.
 
 A failed DAG container records its error. Error reconstruction must preserve
-the DAG error type and the original task operation error types.
+each DAG error type and each task's native operation error type.
 
 ## 11. Experimental marking
 
