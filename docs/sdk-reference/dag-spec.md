@@ -567,20 +567,26 @@ interface CallbackTaskFunction {
 `ParallelTaskHandle` extends `TaskHandle<ParallelResult>`. It mirrors the
 native `ParallelDurableFuture`. `parallel(name)` registers the task. The caller
 then adds branches with `branch(...)`. Data dependencies use `.reads(...)` on
-the returned handle, like the other Java task methods. The branch methods are:
+the returned handle, like the other Java task methods. `ParallelTaskHandle`
+overrides the inherited chainable methods so they return `ParallelTaskHandle`:
 
 ```java
 public interface ParallelTaskHandle extends TaskHandle<ParallelResult> {
-    <T> void branch(
+    @Override
+    ParallelTaskHandle reads(TaskHandle<?>... deps);
+    @Override
+    ParallelTaskHandle runIf(Predicate<Deps> predicate);
+
+    <T> ParallelBranchHandle<T> branch(
             String name, Class<T> resultType, Function<DurableContext, T> fn);
-    <T> void branch(
+    <T> ParallelBranchHandle<T> branch(
             String name, TypeToken<T> resultType, Function<DurableContext, T> fn);
-    <T> void branch(
+    <T> ParallelBranchHandle<T> branch(
             String name,
             Class<T> resultType,
             Function<DurableContext, T> fn,
             ParallelBranchConfig config);
-    <T> void branch(
+    <T> ParallelBranchHandle<T> branch(
             String name,
             TypeToken<T> resultType,
             Function<DurableContext, T> fn,
@@ -588,9 +594,50 @@ public interface ParallelTaskHandle extends TaskHandle<ParallelResult> {
 }
 ```
 
-A branch is part of the parallel task. It has no task handle. `MapFunction`
-and the parallel branch functions keep their native callback shapes. They do
-not receive the task's resolved deps.
+A branch is part of the parallel task. It has no task handle. `branch(...)`
+returns a `ParallelBranchHandle<T>` instead:
+
+```java
+public interface ParallelBranchHandle<T> {}
+```
+
+`ParallelBranchHandle<T>` carries the branch result type. It is not a
+dependency. `ParallelResult` remains the parallel task result, with aggregate
+counts and statuses. A parallel task can have branches with different result
+types. So `ParallelResult` cannot carry each branch value. The branch handle
+supplies the type for the two read paths below.
+
+`Deps` reads a branch value from a dependent task. The dependent task must
+include the parallel task in `reads(...)`:
+
+```java
+var p = d.parallel("p");
+var count = p.branch("count", Integer.class, ctx -> 10);
+var label = p.branch("label", String.class, ctx -> "items");
+var summary = d.step(
+        "summary", String.class,
+        (deps, ctx) -> deps.get(label).orElseThrow() + ": "
+                + deps.get(count).orElseThrow())
+    .reads(p);
+```
+
+`deps.get(count)` returns the branch value. Section 3.2 defines the
+`Deps.get(ParallelBranchHandle<T>)` overload and its empty-result cases.
+
+`DagResult.getBranch(...)` reads a branch value after the DAG completes.
+Section 6.4 defines that accessor.
+
+The covariant overrides keep the parallel type through the chain:
+
+```java
+var fetch = d.step("fetch", Integer.class, (deps, ctx) -> 10);
+ParallelBranchHandle<String> a = d.parallel("p")
+        .reads(fetch)
+        .branch("a", String.class, ctx -> "x");
+```
+
+`MapFunction` and the parallel branch functions keep their native callback
+shapes. They do not receive the task's resolved deps.
 
 #### Go
 
@@ -892,10 +939,18 @@ method signature lets a type checker infer `T` from the handle.
 
 ```java
 <T> Optional<T> get(TaskHandle<T> handle);
+<T> Optional<T> get(ParallelBranchHandle<T> branch);
 ```
 
-The optional contains the result only when the dependency succeeded. It is
-empty for a `FAILED` or `SKIPPED` dependency.
+The task overload's optional contains the result only when the dependency
+succeeded. It is empty for a `FAILED` or `SKIPPED` dependency.
+
+The branch overload reads one branch of a parallel task. The parallel task
+must be a data dependency of the callback's task. The optional contains the
+branch result only when the branch succeeded. It is empty when the branch
+`FAILED` or was `SKIPPED`, when the parallel task `FAILED` or was `SKIPPED`,
+or when the parallel task is not a data dependency. The branch handle supplies
+the result type `T`.
 
 **Go.** `Get` is a generic package function, because Go methods cannot declare
 type parameters:
@@ -1120,7 +1175,8 @@ interface TaskOperationBuilder {
 ```
 
 `ParallelTaskOperation` is the internal parallel descriptor. Its `branch(...)`
-methods match `ParallelTaskHandle` in section 3.1. The callback helper types
+methods match `ParallelTaskHandle` in section 3.1. They return the same
+`ParallelBranchHandle<T>` values. The callback helper types
 have these shapes:
 
 ```java
@@ -1345,6 +1401,11 @@ exactly like a dependency in another SDK's `deps` argument. Only Java has
 `reads`.
 
 `runIf(...)` sets the task predicate. It returns the same handle.
+
+A handle subtype overrides both methods when the chain must keep the subtype.
+`ParallelTaskHandle` is the only such subtype in this specification. It returns
+`ParallelTaskHandle` from both methods. Section 3.1 shows the overrides and a
+compile-valid parallel chain.
 
 ```java
 var fetch = d.step(
@@ -1829,6 +1890,28 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     also exposes `succeeded()`, `failed()`, `skipped()`, `successCount()`,
     `failureCount()`, `skippedCount()`, `totalCount()`, `completionReason()`,
     and `throwIfError()`.
+
+    A parallel branch is not a task. `getBranch` reads one branch value:
+
+    ```java
+    <T> Optional<T> getBranch(
+            String parallelTaskName, String branchName, Class<T> type);
+    <T> Optional<T> getBranch(
+            String parallelTaskName, String branchName, TypeToken<T> type);
+    ```
+
+    The optional contains the branch result only when the named branch
+    succeeded. It is empty when the parallel task never started, the branch
+    name is unknown, or the branch `FAILED` or was `SKIPPED`. `branchName` is
+    the name passed to `branch(...)`.
+
+    ```java
+    Optional<String> label = result.getBranch("p", "label", String.class);
+    ```
+
+    The other SDKs read a branch value from the parallel task's `BatchResult`.
+    Java reads it through `getBranch`, because `ParallelResult` holds aggregate
+    counts and statuses only.
 
 === "Go"
 
