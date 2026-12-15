@@ -1192,17 +1192,18 @@ operation by the supplied ID.
 
 The covered operations and their explicit-ID behavior are:
 
-| Operation                            | Explicit-ID behavior                                                                                                                        |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Step, wait, invoke, waitForCondition | The whole operation runs under the supplied ID.                                                                                             |
-| Child context                        | The child context runs under the supplied ID.                                                                                               |
-| Map, parallel                        | Only the map or parallel container takes the supplied ID. Items and branches keep their native counter IDs inside that container.           |
-| Callback                             | The outer callback container takes the supplied ID. The wait-for-callback operation and its inner operations keep the shape in section 7.3. |
+| Operation                            | Explicit-ID behavior                                                                                                                                       |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Step, wait, invoke, waitForCondition | The whole operation runs under the supplied ID.                                                                                                            |
+| Child context                        | The child context runs under the supplied ID.                                                                                                              |
+| Map, parallel                        | Only the map or parallel container takes the supplied ID. Items and branches keep their native counter IDs inside that container.                          |
+| Callback                             | The wait-for-callback context takes the supplied ID, as a child context does. The callback operation and the submitter step keep the shape in section 7.3. |
 
 For map and parallel, the container supplies the task's stable identity in
 history. The item and branch IDs remain counter-based within the container, as
-they are for native map and parallel. The same rule applies to callback's inner
-operations.
+they are for native map and parallel. For callback, the wait-for-callback
+context supplies the task's stable identity. The callback operation and the
+submitter step keep their native counter IDs inside that context.
 
 In Rust, `step`, `wait`, `invoke`, `run_in_child_context`,
 `wait_for_condition`, `create_callback`, `wait_for_callback`, `map`, and
@@ -1604,17 +1605,17 @@ operation name. There is no per-task wrapper.
 
 ### 7.2 Native operations
 
-| Task kind          | Native history under the DAG container                                    |
-| ------------------ | ------------------------------------------------------------------------- |
-| Step               | `StepStarted` and a terminal step event, SubType `Step`, name = task name |
-| Wait               | `WaitStarted` and `WaitSucceeded`, SubType `Wait`, name = task name       |
-| Invoke             | `ChainedInvokeStarted` and a terminal invoke event, name = task name      |
-| Wait for condition | Step events, SubType `WaitForCondition`, name = task name                 |
-| Child context      | Context events, SubType `RunInChildContext`, name = task name             |
-| Map                | Context events, SubType `Map`, name = task name                           |
-| Parallel           | Context events, SubType `Parallel`, name = task name                      |
-| Callback           | The two-level callback shape in section 7.3                               |
-| Nested DAG         | Context events, SubType `Dag`, name = task name                           |
+| Task kind          | Native history under the DAG container                                                                             |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| Step               | `StepStarted` and a terminal step event, SubType `Step`, name = task name                                          |
+| Wait               | `WaitStarted` and `WaitSucceeded`, SubType `Wait`, name = task name                                                |
+| Invoke             | `ChainedInvokeStarted` and a terminal invoke event, name = task name                                               |
+| Wait for condition | Step events, SubType `WaitForCondition`, name = task name                                                          |
+| Child context      | Context events, SubType `RunInChildContext`, name = task name                                                      |
+| Map                | Context events, SubType `Map`, name = task name                                                                    |
+| Parallel           | Context events, SubType `Parallel`, name = task name                                                               |
+| Callback           | A `WaitForCallback` context, name = task name, with the native callback operation and submitter step (section 7.3) |
+| Nested DAG         | Context events, SubType `Dag`, name = task name                                                                    |
 
 Map iterations and parallel branches follow the native map and parallel history
 rules. `nesting` controls whether those child contexts are checkpointed or
@@ -1626,18 +1627,17 @@ operation error and retains its original DAG error type.
 
 ### 7.3 Callback task
 
-A callback task has an outer container and the native wait-for-callback shape:
+The wait-for-callback context takes the task ID directly. The callback
+operation and the submitter step keep their native shape inside it:
 
 ```text
-ContextStarted   SubType=Callback         Name=<task>  ParentId=<dag>
-  ContextStarted SubType=WaitForCallback  Name=<task>  ParentId=<callback container>
-    CallbackStarted SubType=Callback                   ParentId=<waitForCallback>
-    StepStarted     SubType=Step                       ParentId=<waitForCallback>
+ContextStarted   SubType=WaitForCallback  Name=<task>  Id=<task id>  ParentId=<dag>
+  CallbackStarted SubType=Callback                                   ParentId=<waitForCallback>
+  StepStarted     SubType=Step                                       ParentId=<waitForCallback>
 ```
 
 The inner step runs the submitter. The callback operation has no name of its
-own. The task name belongs to the outer container and the wait-for-callback
-operation.
+own. The task name belongs to the wait-for-callback context.
 
 ### 7.4 Nested DAG
 
@@ -2055,3 +2055,11 @@ internal in every SDK. It is not exported and not documented.
 A public method adds exactly one operation. So the builder checks cannot fail.
 The internal path has no operation builder. The task name is the operation
 name, and the public method passes it.
+
+### 13.10 Callback task without an outer container
+
+The native wait-for-callback operation is already a named child context. It
+takes the task ID directly, as map and parallel do. The extra container changed
+serialization, error types, and replay events. So the callback task has one
+`WaitForCallback` context. The callback operation and the submitter step keep
+their native shape and counter IDs inside it.
