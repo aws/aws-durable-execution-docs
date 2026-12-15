@@ -509,12 +509,8 @@ public interface DagContext {
             MapFunction<I, O> mapFunc,
             MapConfig config);
 
-    <T> TaskHandle<ParallelResult> parallel(
-            String name, List<ParallelBranch<T>> branches);
-    <T> TaskHandle<ParallelResult> parallel(
-            String name,
-            List<ParallelBranch<T>> branches,
-            ParallelConfig config);
+    ParallelTaskHandle parallel(String name);
+    ParallelTaskHandle parallel(String name, ParallelConfig config);
 
     <T> TaskHandle<T> waitForCallback(
             String name,
@@ -568,10 +564,33 @@ interface CallbackTaskFunction {
 }
 ```
 
-`ParallelBranch<T>` is a DAG branch descriptor with a name, result type,
-native branch function, and optional `ParallelBranchConfig`. `MapFunction` and
-the parallel branch functions keep their native callback shapes. They do not
-receive the task's resolved deps.
+`ParallelTaskHandle` extends `TaskHandle<ParallelResult>`. It mirrors the
+native `ParallelDurableFuture`. `parallel(name)` registers the task. The caller
+then adds branches with `branch(...)`. Data dependencies use `.reads(...)` on
+the returned handle, like the other Java task methods. The branch methods are:
+
+```java
+public interface ParallelTaskHandle extends TaskHandle<ParallelResult> {
+    <T> void branch(
+            String name, Class<T> resultType, Function<DurableContext, T> fn);
+    <T> void branch(
+            String name, TypeToken<T> resultType, Function<DurableContext, T> fn);
+    <T> void branch(
+            String name,
+            Class<T> resultType,
+            Function<DurableContext, T> fn,
+            ParallelBranchConfig config);
+    <T> void branch(
+            String name,
+            TypeToken<T> resultType,
+            Function<DurableContext, T> fn,
+            ParallelBranchConfig config);
+}
+```
+
+A branch is part of the parallel task. It has no task handle. `MapFunction`
+and the parallel branch functions keep their native callback shapes. They do
+not receive the task's resolved deps.
 
 #### Go
 
@@ -615,7 +634,7 @@ func WaitForCondition[S any](
     opts ...Option,
 ) TaskHandle[S]
 
-func Child[O any](
+func RunInChildContext[O any](
     d *durable.DagBuilder,
     name string,
     deps []AnyHandle,
@@ -624,15 +643,6 @@ func Child[O any](
 ) TaskHandle[O]
 
 func Map[I, O any](
-    d *durable.DagBuilder,
-    name string,
-    deps []AnyHandle,
-    items []I,
-    fn func(durable.Context, I, int) (O, error),
-    opts ...Option,
-) TaskHandle[BatchResult[O]]
-
-func MapFromDeps[I, O any](
     d *durable.DagBuilder,
     name string,
     deps []AnyHandle,
@@ -666,11 +676,13 @@ func SubDag(
 ) TaskHandle[*DagResult]
 ```
 
-`Child` is the `runInChildContext` operation. `SubDag` is the nested `dag`
-operation. `Map` takes static items. `MapFromDeps` takes an items function.
-The two map functions keep the Go type checks at compile time. `Option` is the
-common task option type. It includes `WithRunIf`, the native operation
-options, and the nested DAG options.
+`RunInChildContext` is the `runInChildContext` operation. `SubDag` is the
+nested `dag` operation. `SubDag` is the one naming exception. The name
+`dag.Dag` would repeat the package name. `Map` takes an items function. The
+items function receives resolved deps. It returns the items to map over. This
+keeps the Go type checks at compile time. `Option` is the common task option
+type. It includes `WithRunIf`, the native operation options, and the nested DAG
+options.
 
 #### Rust
 
@@ -727,17 +739,7 @@ impl DagContext {
         F: FnOnce(Deps, DurableContext) -> Fut + Send + 'static,
         Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
 
-    pub fn map<Items, I, O, F, Fut>(
-        &self,
-        items: Items,
-        f: F,
-    ) -> MapTaskBuilder<I, O, F, Fut>
-    where
-        Items: IntoIterator<Item = I>,
-        F: Fn(DurableContext, I, usize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
-
-    pub fn map_from_deps<I, O, F, Fut, G>(
+    pub fn map<I, O, F, Fut, G>(
         &self,
         items: G,
         f: F,
@@ -768,10 +770,10 @@ impl DagContext {
 }
 ```
 
-The map, `map_from_deps`, and parallel builders produce `BatchResult<O>` as the
-task result. The map and parallel item functions keep their native shapes. The
-`map_from_deps` items function receives resolved deps. The nested DAG builder
-exposes the DAG configuration methods.
+The map and parallel builders produce `BatchResult<O>` as the task result. The
+map items function receives resolved deps. It returns the items to map over.
+The map and parallel item functions keep their native shapes. The nested DAG
+builder exposes the DAG configuration methods.
 
 ### 3.2 Internal task path and operation builder
 
@@ -804,9 +806,6 @@ The SDK checks its result before `task` returns.
 `build` must return the descriptor created by this invocation's operation
 builder. The descriptor must come from a method call on that same builder. A
 second operation method call on one builder fails immediately.
-
-The operation builder creates a descriptor. It does not start the operation.
-The scheduler starts the selected native operation later, under the task ID.
 
 The operation builder creates a descriptor. It does not start the operation.
 The scheduler starts the selected native operation later, under the task ID.
@@ -937,7 +936,7 @@ native branch function shape. It does not receive the task's resolved deps.
 #### TypeScript operation builder
 
 ```ts
-export interface TaskOperationBuilder<
+interface TaskOperationBuilder<
   TDeps extends readonly AnyTaskHandle[],
   TLogger extends DurableLogger = DurableLogger,
 > {
@@ -1073,7 +1072,7 @@ Java passes `Deps` first to task operation callbacks. `Deps.get(handle)` returns
 `Optional<T>`. The optional is empty when that data dependency did not succeed.
 
 ```java
-public interface TaskOperationBuilder {
+interface TaskOperationBuilder {
     <T> TaskOperation<T> step(Class<T> type, StepTaskFunction<T> fn);
     <T> TaskOperation<T> step(Class<T> type, StepTaskFunction<T> fn, StepConfig config);
 
@@ -1112,9 +1111,7 @@ public interface TaskOperationBuilder {
             MapFunction<I, O> mapFunc,
             MapConfig config);
 
-    <T> TaskOperation<ParallelResult> parallel(
-            List<ParallelBranch<T>> branches,
-            ParallelConfig config);
+    ParallelTaskOperation parallel(ParallelConfig config);
 
     TaskOperation<DagResult> dag(
             Consumer<DagContext> register,
@@ -1122,9 +1119,9 @@ public interface TaskOperationBuilder {
 }
 ```
 
-The callback helper types have these shapes. `ParallelBranch<T>` is a DAG
-branch descriptor with a name, result type, native branch function, and optional
-`ParallelBranchConfig`:
+`ParallelTaskOperation` is the internal parallel descriptor. Its `branch(...)`
+methods match `ParallelTaskHandle` in section 3.1. The callback helper types
+have these shapes:
 
 ```java
 @FunctionalInterface
@@ -1167,77 +1164,70 @@ also accept `TypeToken<T>` wherever it accepts `Class<T>` for an operation resul
 Go uses package functions because methods cannot declare type parameters:
 
 ```go
-func Task[T any](
+func task[T any](
     d *DagBuilder,
     name string,
     deps []AnyHandle,
-    build func(op *TaskOp) TaskOperation[T],
+    build func(op *taskOp) taskOperation[T],
     opts ...TaskOption,
 ) TaskHandle[T]
 
-func OpStep[T any](
-    op *TaskOp,
+func opStep[T any](
+    op *taskOp,
     fn func(Deps, StepContext) (T, error),
     opts ...StepOption,
-) TaskOperation[T]
+) taskOperation[T]
 
-func OpWait(op *TaskOp, duration time.Duration) TaskOperation[Void]
+func opWait(op *taskOp, duration time.Duration) taskOperation[Void]
 
-func OpInvoke[O, I any](
-    op *TaskOp,
+func opInvoke[O, I any](
+    op *taskOp,
     functionID string,
     payload func(Deps) (I, error),
     opts ...InvokeOption,
-) TaskOperation[O]
+) taskOperation[O]
 
-func OpCallback[O any](
-    op *TaskOp,
+func opCallback[O any](
+    op *taskOp,
     submitter func(Deps, StepContext, string) error,
     opts ...WaitForCallbackOption,
-) TaskOperation[O]
+) taskOperation[O]
 
-func OpWaitForCondition[S any](
-    op *TaskOp,
+func opWaitForCondition[S any](
+    op *taskOp,
     check func(Deps, StepContext, S) (S, error),
     cfg ConditionConfig[S],
-) TaskOperation[S]
+) taskOperation[S]
 
-func OpChild[O any](
-    op *TaskOp,
+func opRunInChildContext[O any](
+    op *taskOp,
     fn func(Deps, Context) (O, error),
     opts ...ChildOption,
-) TaskOperation[O]
+) taskOperation[O]
 
-func OpMap[I, O any](
-    op *TaskOp,
-    items []I,
-    fn func(Context, I, int) (O, error),
-    opts ...BatchOption,
-) TaskOperation[BatchResult[O]]
-
-func OpMapFromDeps[I, O any](
-    op *TaskOp,
+func opMap[I, O any](
+    op *taskOp,
     items func(Deps) ([]I, error),
     fn func(Context, I, int) (O, error),
     opts ...BatchOption,
-) TaskOperation[BatchResult[O]]
+) taskOperation[BatchResult[O]]
 
-func OpParallel[O any](
-    op *TaskOp,
+func opParallel[O any](
+    op *taskOp,
     branches []Branch[O],
     opts ...BatchOption,
-) TaskOperation[BatchResult[O]]
+) taskOperation[BatchResult[O]]
 
-func OpSubDag(
-    op *TaskOp,
+func opSubDag(
+    op *taskOp,
     register func(*DagBuilder) error,
     opts ...DagOption,
-) TaskOperation[*DagResult]
+) taskOperation[*DagResult]
 ```
 
-`OpChild` is the `runInChildContext` operation. `OpSubDag` is the nested `dag`
-operation. Go has separate map functions for static items and deps-derived
-items. This keeps the Go type checks at compile time.
+`opRunInChildContext` is the `runInChildContext` operation. `opSubDag` is the
+nested `dag` operation. `opMap` takes an items function. The items function
+receives resolved deps. This keeps the Go type checks at compile time.
 
 #### Rust operation builder
 
@@ -1246,26 +1236,26 @@ configuration methods. They do not expose `.name()`, `.future()`, `.spawn()`,
 or `.await`. This prevents a registration callback from starting an operation.
 
 ```rust
-pub struct TaskOperationBuilder<'a> { /* ... */ }
+pub(crate) struct TaskOperationBuilder<'a> { /* ... */ }
 
 impl<'a> TaskOperationBuilder<'a> {
-    pub fn step<O, F, Fut>(&self, f: F) -> StepTaskOperation<O>
+    pub(crate) fn step<O, F, Fut>(&self, f: F) -> StepTaskOperation<O>
     where
         F: FnOnce(Deps, StepContext) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
 
-    pub fn wait(&self, duration: Duration) -> WaitTaskOperation;
+    pub(crate) fn wait(&self, duration: Duration) -> WaitTaskOperation;
 
-    pub fn invoke<O, I, P>(&self, function_id: &str, payload: P) -> InvokeTaskOperation<O>
+    pub(crate) fn invoke<O, I, P>(&self, function_id: &str, payload: P) -> InvokeTaskOperation<O>
     where
         P: FnOnce(Deps) -> Result<I, BoxError> + Send + 'static;
 
-    pub fn callback<O, F, Fut>(&self, submitter: F) -> CallbackTaskOperation<O>
+    pub(crate) fn callback<O, F, Fut>(&self, submitter: F) -> CallbackTaskOperation<O>
     where
         F: FnOnce(Deps, StepContext, String) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<(), BoxError>> + Send + 'static;
 
-    pub fn wait_for_condition<S, F, Fut>(
+    pub(crate) fn wait_for_condition<S, F, Fut>(
         &self,
         check: F,
         initial_state: S,
@@ -1274,21 +1264,12 @@ impl<'a> TaskOperationBuilder<'a> {
         F: Fn(Deps, StepContext, S) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<S, BoxError>> + Send + 'static;
 
-    pub fn run_in_child_context<O, F, Fut>(&self, f: F) -> ChildTaskOperation<O>
+    pub(crate) fn run_in_child_context<O, F, Fut>(&self, f: F) -> ChildTaskOperation<O>
     where
         F: FnOnce(Deps, DurableContext) -> Fut + Send + 'static,
         Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
 
-    pub fn map<I, O, F, Fut>(
-        &self,
-        items: Vec<I>,
-        f: F,
-    ) -> MapTaskOperation<I, O>
-    where
-        F: Fn(DurableContext, I, usize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
-
-    pub fn map_from_deps<I, O, F, Fut, G>(
+    pub(crate) fn map<I, O, F, Fut, G>(
         &self,
         items: G,
         f: F,
@@ -1298,12 +1279,12 @@ impl<'a> TaskOperationBuilder<'a> {
         F: Fn(DurableContext, I, usize) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
 
-    pub fn parallel<O>(
+    pub(crate) fn parallel<O>(
         &self,
         branches: Vec<Branch<O>>,
     ) -> ParallelTaskOperation<O>;
 
-    pub fn dag<F>(&self, register: F) -> DagTaskOperation
+    pub(crate) fn dag<F>(&self, register: F) -> DagTaskOperation
     where
         F: FnOnce(&mut DagContext) + Send + 'static;
 }
@@ -1316,8 +1297,8 @@ descriptors expose their native completion, nesting, concurrency, serdes, and
 summary methods. The nested DAG descriptor exposes the DAG configuration
 methods.
 
-The `map`, `map_from_deps`, and `parallel` descriptors produce `BatchResult<O>`
-as the task result. The value stored in `DagResult` for these tasks is
+The `map` and `parallel` descriptors produce `BatchResult<O>` as the task
+result. The value stored in `DagResult` for these tasks is
 `BatchResult<O>`. This matches the native `await_batch()` and `spawn_batch()`
 output. Native `.await`, `.spawn()`, and `IntoFuture` produce `Vec<O>` for map
 and parallel instead. A DAG task keeps the full batch result, so it retains
@@ -1389,16 +1370,17 @@ operation with no task operation events:
 | Builder produced no operation                 | `DagTaskOperationError`, reason `NONE`     |
 | Builder called two operation methods          | `DagTaskOperationError`, reason `MULTIPLE` |
 | Builder returned another builder's descriptor | `DagTaskOperationError`, reason `FOREIGN`  |
-| Task method called after registration closed  | `DagRegistrationClosedError`               |
 
 The three builder errors can only come from SDK code, as section 3.2 explains.
 
-Late registration is different. It can happen after tasks have started. It
-fails the DAG when the SDK detects it. Task operation events that were already
-written remain in history. Section 3.5 gives the late-registration cases.
+Late registration fails with `DagRegistrationClosedError`. It can happen after
+tasks have started. It fails the DAG when the SDK detects it. Task operation
+events that were already written remain in history. Section 3.5 gives the
+late-registration cases.
 
-Every DAG error is also an operation error. This rule covers each registration
-error above, `DagPredicateError`, and `DagCompletionError`. The following table
+Every DAG error is also an operation error. This rule covers every
+registration error, `DagPredicateError`, and `DagCompletionError`. The
+following table
 names the operation error base for each DAG error:
 
 | DAG error                    | JavaScript base         | Python base             | Java base                   | Go `errors.As` target     | Rust value       |
@@ -2283,7 +2265,7 @@ Every implementation task uses the following sections:
 | Task | Required sections                                                             |
 | ---- | ----------------------------------------------------------------------------- |
 | T1   | Sections 4.2 and 4.3 for explicit IDs; section 7 for native operation history |
-| T2   | Sections 2, 3.1, 3.3, 3.4, 3.5, 4, and 10                                     |
+| T2   | Sections 2, 3.1, 3.2, 3.3, 3.4, 3.5, 4, and 10                                |
 | T3   | Sections 5.1, 5.4, 6, 7.1, 7.2, 8.1, and 9.1                                  |
 | T4   | Sections 3.3, 5.1, and 6.3                                                    |
 | T5   | Sections 5.2, 5.3, 6.1, and 6.2                                               |
