@@ -573,6 +573,10 @@ overrides the inherited chainable methods so they return `ParallelTaskHandle`:
 ```java
 public interface ParallelTaskHandle extends TaskHandle<ParallelResult> {
     @Override
+    ParallelTaskHandle after(TaskHandle<?>... deps);
+    @Override
+    ParallelTaskHandle triggerRule(TriggerRule rule);
+    @Override
     ParallelTaskHandle reads(TaskHandle<?>... deps);
     @Override
     ParallelTaskHandle runIf(Predicate<Deps> predicate);
@@ -605,7 +609,7 @@ public interface ParallelBranchHandle<T> {}
 dependency. `ParallelResult` remains the parallel task result, with aggregate
 counts and statuses. A parallel task can have branches with different result
 types. So `ParallelResult` cannot carry each branch value. The branch handle
-supplies the type for the two read paths below.
+supplies the result type for the `Deps.get` read path below.
 
 `Deps` reads a branch value from a dependent task. The dependent task must
 include the parallel task in `reads(...)`:
@@ -624,15 +628,17 @@ var summary = d.step(
 `deps.get(count)` returns the branch value. Section 3.2 defines the
 `Deps.get(ParallelBranchHandle<T>)` overload and its empty-result cases.
 
-`DagResult.getBranch(...)` reads a branch value after the DAG completes.
-Section 6.4 defines that accessor.
+`DagResult` has no branch accessor. Section 6.4 gives the Java result API.
 
 The covariant overrides keep the parallel type through the chain:
 
 ```java
 var fetch = d.step("fetch", Integer.class, (deps, ctx) -> 10);
 ParallelBranchHandle<String> a = d.parallel("p")
+        .after(fetch)
+        .triggerRule(TriggerRule.ALL_SUCCESS)
         .reads(fetch)
+        .runIf(deps -> deps.get(fetch).isPresent())
         .branch("a", String.class, ctx -> "x");
 ```
 
@@ -946,11 +952,18 @@ The task overload's optional contains the result only when the dependency
 succeeded. It is empty for a `FAILED` or `SKIPPED` dependency.
 
 The branch overload reads one branch of a parallel task. The parallel task
-must be a data dependency of the callback's task. The optional contains the
-branch result only when the branch succeeded. It is empty when the branch
-`FAILED` or was `SKIPPED`, when the parallel task `FAILED` or was `SKIPPED`,
-or when the parallel task is not a data dependency. The branch handle supplies
-the result type `T`.
+must be a data dependency of the callback's task. The optional is present only
+when the parallel task `SUCCEEDED` and the named branch succeeded. It is empty
+for every other parallel-task status, including `STARTED`, and for a branch
+that did not succeed. It is also empty when the parallel task is not a data
+dependency. A trigger rule such as `ALL_DONE` can run a task whose parallel
+dependency did not succeed. The callback then sees an empty optional, the same
+as `get(TaskHandle<T>)` for a `FAILED` or `SKIPPED` dependency. The branch
+handle supplies the result type `T`.
+
+The branch value comes from the branch's own child operation record, the same
+way native Java `ParallelDurableFuture` branch futures replay. A
+completed-DAG replay does not run `register`, so it performs no branch read.
 
 **Go.** `Get` is a generic package function, because Go methods cannot declare
 type parameters:
@@ -1387,9 +1400,11 @@ Python uses `after(*handles)` and `trigger_rule(rule)`. Go uses `After` and
 deps. The added edges participate in the trigger rule. A later `.triggerRule`
 call replaces the earlier rule for that task.
 
-Java also has these chainable methods:
+Java declares all four chainable methods:
 
 ```java
+TaskHandle<T> after(TaskHandle<?>... deps);
+TaskHandle<T> triggerRule(TriggerRule rule);
 TaskHandle<T> reads(TaskHandle<?>... deps);
 TaskHandle<T> runIf(Predicate<Deps> predicate);
 ```
@@ -1402,9 +1417,9 @@ exactly like a dependency in another SDK's `deps` argument. Only Java has
 
 `runIf(...)` sets the task predicate. It returns the same handle.
 
-A handle subtype overrides both methods when the chain must keep the subtype.
+A handle subtype overrides all four methods when the chain must keep the subtype.
 `ParallelTaskHandle` is the only such subtype in this specification. It returns
-`ParallelTaskHandle` from both methods. Section 3.1 shows the overrides and a
+`ParallelTaskHandle` from all four methods. Section 3.1 shows the overrides and a
 compile-valid parallel chain.
 
 ```java
@@ -1891,27 +1906,11 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     `failureCount()`, `skippedCount()`, `totalCount()`, `completionReason()`,
     and `throwIfError()`.
 
-    A parallel branch is not a task. `getBranch` reads one branch value:
-
-    ```java
-    <T> Optional<T> getBranch(
-            String parallelTaskName, String branchName, Class<T> type);
-    <T> Optional<T> getBranch(
-            String parallelTaskName, String branchName, TypeToken<T> type);
-    ```
-
-    The optional contains the branch result only when the named branch
-    succeeded. It is empty when the parallel task never started, the branch
-    name is unknown, or the branch `FAILED` or was `SKIPPED`. `branchName` is
-    the name passed to `branch(...)`.
-
-    ```java
-    Optional<String> label = result.getBranch("p", "label", String.class);
-    ```
-
-    The other SDKs read a branch value from the parallel task's `BatchResult`.
-    Java reads it through `getBranch`, because `ParallelResult` holds aggregate
-    counts and statuses only.
+    A parallel branch is not a task. `DagResult` has no branch accessor. Java
+    reads a branch value only inside a dependent task, through
+    `deps.get(branchHandle)` (section 3.2). The other SDKs read a branch value
+    from the parallel task's `BatchResult`. Java keeps `ParallelResult` to
+    aggregate counts and statuses, so `DagResult` stores no branch values.
 
 === "Go"
 
@@ -2159,6 +2158,10 @@ list in `startedTaskNames`. A `STARTED` task's operation can finish during the
 rerun. Its downstream tasks do not start, even when that completion makes them
 ready.
 
+The rerun runs `register` again. A reading task whose body runs in the rerun,
+such as a `STARTED` task whose operation finishes, reads the branch value from
+that branch's child operation record. The envelope adds no branch payload.
+
 The SDK then builds the `DagResult` from the envelope, not from the rerun's
 outcomes:
 
@@ -2370,6 +2373,8 @@ decision is part of this specification. No open items remain.
 Every SDK, including JavaScript, reruns the DAG body when a result exceeds the
 checkpoint size limit. The envelope keeps every task's status, skip reason, and
 `startedTaskNames`. Results and errors come from each task's own checkpoint.
+A Java task that reads a branch during the rerun reads the branch's child
+operation record. The envelope stores no branch values.
 Each SDK exposes one per-task outcome lookup. It distinguishes `STARTED` from a
 task that never started.
 
