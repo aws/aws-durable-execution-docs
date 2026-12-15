@@ -18,8 +18,9 @@ terminal state. Independent ready tasks can run concurrently.
 
 The design has four fixed decisions.
 
-- A single `task` method registers a task. An operation builder selects its one
-    operation. This is Option C in the task API decision.
+- One public method per operation registers a task. Each method calls the
+    internal `task` path, which uses an operation builder. The internal path is
+    Option C in the task API decision.
 - `dag` returns every task outcome in a `DagResult`. This is Option X with typed
     access in the result API decision. Option Z is not included.
 - DAG belongs to the core SDK in all five languages.
@@ -115,8 +116,9 @@ The entry point runs the graph as a child context. The child context has SubType
 
 The JavaScript `register` callback returns a record of handles. The record
 provides result types only. The SDK does not use it to order or identify tasks.
-A JavaScript registration callback may be async. Each task builder still runs
-synchronously when its `task` call executes.
+A JavaScript registration callback may be async. Each task method still runs
+synchronously when it is called. Registration closes when the callback's
+returned promise resolves.
 
 Python, Java, Go, and Rust use their native optional-configuration style. Go
 uses package functions because Go methods cannot declare type parameters.
@@ -127,8 +129,10 @@ uses package functions because Go methods cannot declare type parameters.
 
     ```ts
     const result = await context.dag("diamond", (d) => {
-      const fetch = d.task("fetch", [], (op) =>
-        op.step(async (_deps, _ctx): Promise<number> => 10),
+      const fetch = d.step(
+        "fetch",
+        [],
+        async (_deps, _ctx): Promise<number> => 10,
       );
       return { fetch };
     });
@@ -140,9 +144,10 @@ uses package functions because Go methods cannot declare type parameters.
 
     ```python
     def register(d):
-        fetch = d.task(
-            lambda op: op.step(lambda deps, step_context: 10),
+        fetch = d.step(
+            lambda deps, step_context: 10,
             name="fetch",
+            deps=[],
         )
         return {"fetch": fetch}
 
@@ -154,10 +159,8 @@ uses package functions because Go methods cannot declare type parameters.
 
     ```java
     DagResult result = context.dag("diamond", d -> {
-        var fetch = d.task(
-                "fetch",
-                List.of(),
-                op -> op.step(Integer.class, (deps, stepContext) -> 10));
+        var fetch = d.step(
+                "fetch", Integer.class, (deps, stepContext) -> 10);
     });
     ```
 
@@ -165,12 +168,9 @@ uses package functions because Go methods cannot declare type parameters.
 
     ```go
     result, err := durable.Dag(ctx, "diamond", func(d *durable.DagBuilder) error {
-        fetch := durable.Task(d, "fetch", nil,
-            func(op *durable.TaskOp) durable.TaskOperation[int] {
-                return durable.OpStep(op,
-                    func(_ durable.Deps, _ durable.StepContext) (int, error) {
-                        return 10, nil
-                    })
+        fetch := dag.Step(d, "fetch", nil,
+            func(_ dag.Deps, _ durable.StepContext) (int, error) {
+                return 10, nil
             })
         _ = fetch
         return nil
@@ -182,9 +182,9 @@ uses package functions because Go methods cannot declare type parameters.
     ```rust
     let result = ctx
         .dag(|d| {
-            let fetch = d.task("fetch", &[], |op| {
-                op.step(|_deps, _step_context| async { Ok(10) })
-            });
+            let fetch = d
+                .step(|_deps, _step_context| async { Ok(10) })
+                .name("fetch");
             let _ = fetch;
         })
         .name("diamond")
@@ -193,18 +193,609 @@ uses package functions because Go methods cannot declare type parameters.
 
 ## 3. Task registration
 
-### 3.1 `task`
+### 3.1 Public task methods
 
-The canonical shape is:
+The public way to add a task is one method per operation on the DAG context.
+Each method mirrors the native operation. Each method registers exactly one
+task. The task name is the native operation name. A task does not add an
+operation of its own.
+
+Every public method calls the internal `task` path in section 3.2. That path
+creates one operation descriptor. So a DAG with `N` single-operation tasks has
+`N + 1` operations, including the DAG container.
+
+Code that needs several operations in one task uses `runInChildContext`. The
+task has one child-context operation. Its callback receives the child durable
+context. The callback calls its operations on that child context.
+
+The per-language signatures are below. The `deps` argument declares data
+dependencies. Java declares them with `.reads(...)` instead. The callback
+types take `deps` first, also when the task has no data dependencies. Section
+3.2 defines the callback argument order and resolved deps access.
+
+The task config carries `runIf`. JavaScript combines it with the operation
+config in the method's `config` argument. Python uses the `run_if` keyword. Java
+uses `TaskHandle.runIf(...)`. Go uses the `WithRunIf` option. Rust uses the
+builder method `.run_if(...)`.
+
+#### TypeScript
+
+```ts
+interface TaskConfig<TDeps extends readonly AnyTaskHandle[]> {
+  runIf?: (deps: DepsMap<TDeps>) => boolean;
+}
+
+export interface DagContext<TLogger extends DurableLogger = DurableLogger> {
+  step<TName extends string, TDeps extends readonly AnyTaskHandle[], TResult>(
+    name: TName,
+    deps: TDeps,
+    fn: StepTaskFn<TDeps, TResult>,
+    config?: StepConfig<TResult> & TaskConfig<TDeps>,
+  ): TaskHandle<TName, TResult>;
+
+  wait<TName extends string, TDeps extends readonly AnyTaskHandle[]>(
+    name: TName,
+    deps: TDeps,
+    duration: Duration,
+    config?: TaskConfig<TDeps>,
+  ): TaskHandle<TName, void>;
+
+  invoke<
+    TName extends string,
+    TDeps extends readonly AnyTaskHandle[],
+    TIn,
+    TOut,
+  >(
+    name: TName,
+    funcId: string,
+    deps: TDeps,
+    payloadFn: PayloadTaskFn<TDeps, TIn>,
+    config?: InvokeConfig<TIn, TOut> & TaskConfig<TDeps>,
+  ): TaskHandle<TName, TOut>;
+
+  waitForCondition<
+    TName extends string,
+    TDeps extends readonly AnyTaskHandle[],
+    TState,
+  >(
+    name: TName,
+    deps: TDeps,
+    check: CheckTaskFn<TDeps, TState, TLogger>,
+    config: WaitForConditionConfig<TState> & TaskConfig<TDeps>,
+  ): TaskHandle<TName, TState>;
+
+  runInChildContext<
+    TName extends string,
+    TDeps extends readonly AnyTaskHandle[],
+    TResult,
+  >(
+    name: TName,
+    deps: TDeps,
+    fn: ChildTaskFn<TDeps, TResult, TLogger>,
+    config?: ChildConfig<TResult> & TaskConfig<TDeps>,
+  ): TaskHandle<TName, TResult>;
+
+  map<
+    TName extends string,
+    TDeps extends readonly AnyTaskHandle[],
+    TIn,
+    TOut,
+  >(
+    name: TName,
+    deps: TDeps,
+    items: MapItems<TDeps, TIn>,
+    mapFunc: MapFunc<TIn, TOut, TLogger>,
+    config?: MapConfig<TIn, TOut> & TaskConfig<TDeps>,
+  ): TaskHandle<TName, BatchResult<TOut>>;
+
+  parallel<
+    TName extends string,
+    TDeps extends readonly AnyTaskHandle[],
+    TOut,
+  >(
+    name: TName,
+    deps: TDeps,
+    branches: (
+      | ParallelFunc<TOut, TLogger>
+      | NamedParallelBranch<TOut, TLogger>
+    )[],
+    config?: ParallelConfig<TOut> & TaskConfig<TDeps>,
+  ): TaskHandle<TName, BatchResult<TOut>>;
+
+  waitForCallback<
+    TName extends string,
+    TDeps extends readonly AnyTaskHandle[],
+    TResult = string,
+  >(
+    name: TName,
+    deps: TDeps,
+    submitter: SubmitterTaskFn<TDeps, TLogger>,
+    config?: WaitForCallbackConfig<TResult> & TaskConfig<TDeps>,
+  ): TaskHandle<TName, TResult>;
+
+  dag<
+    TName extends string,
+    TDeps extends readonly AnyTaskHandle[],
+    THandles extends Record<string, AnyTaskHandle> = Record<string, never>,
+  >(
+    name: TName,
+    deps: TDeps,
+    register: (
+      subDagCtx: DagContext<TLogger>,
+    ) => THandles | void | Promise<THandles | void>,
+    config?: DagConfig & TaskConfig<TDeps>,
+  ): TaskHandle<TName, DagResult<THandles>>;
+}
+```
+
+`MapItems` is an array, or a function that returns an array. The function
+receives resolved deps. It runs at task execution time. It must be synchronous
+and deterministic.
+
+`PayloadTaskFn` computes the invoke payload from resolved deps. It may return
+a value or a promise. It does not receive a durable context.
+
+`SubmitterTaskFn` receives resolved deps, the callback ID, and the native
+callback context. `CheckTaskFn` receives resolved deps, state, and the native
+check context. `ChildTaskFn` receives resolved deps and the child durable
+context.
+
+#### Python
+
+Python uses `name` and `deps` as keyword arguments. `run_if` is keyword-only.
+
+```python
+class DagContext:
+    def step(
+        self,
+        func: Callable[[Deps, StepContext], T],
+        *,
+        name: str,
+        deps: Sequence[TaskHandle] = (),
+        config: StepConfig | None = None,
+        run_if: Callable[[Deps], bool] | None = None,
+    ) -> TaskHandle[T]: ...
+
+    def wait(
+        self,
+        duration: Duration,
+        *,
+        name: str,
+        deps: Sequence[TaskHandle] = (),
+        run_if: Callable[[Deps], bool] | None = None,
+    ) -> TaskHandle[None]: ...
+
+    def invoke(
+        self,
+        function_name: str,
+        payload: P | Callable[[Deps], P],
+        *,
+        name: str,
+        deps: Sequence[TaskHandle] = (),
+        config: InvokeConfig[P, R] | None = None,
+        run_if: Callable[[Deps], bool] | None = None,
+    ) -> TaskHandle[R]: ...
+
+    def wait_for_condition(
+        self,
+        check: Callable[[Deps, T, WaitForConditionCheckContext], T],
+        config: WaitForConditionConfig[T],
+        *,
+        name: str,
+        deps: Sequence[TaskHandle] = (),
+        run_if: Callable[[Deps], bool] | None = None,
+    ) -> TaskHandle[T]: ...
+
+    def run_in_child_context(
+        self,
+        func: Callable[[Deps, DurableContext], T],
+        *,
+        name: str,
+        deps: Sequence[TaskHandle] = (),
+        config: ChildConfig | None = None,
+        run_if: Callable[[Deps], bool] | None = None,
+    ) -> TaskHandle[T]: ...
+
+    def map(
+        self,
+        items: Sequence[U] | Callable[[Deps], Sequence[U]],
+        func: Callable[[DurableContext, U, int, Sequence[U]], T],
+        *,
+        name: str,
+        deps: Sequence[TaskHandle] = (),
+        config: MapConfig | None = None,
+        run_if: Callable[[Deps], bool] | None = None,
+    ) -> TaskHandle[BatchResult[T]]: ...
+
+    def parallel(
+        self,
+        functions: Sequence[
+            Callable[[DurableContext], T] | ParallelBranch[T]
+        ],
+        *,
+        name: str,
+        deps: Sequence[TaskHandle] = (),
+        config: ParallelConfig | None = None,
+        run_if: Callable[[Deps], bool] | None = None,
+    ) -> TaskHandle[BatchResult[T]]: ...
+
+    def wait_for_callback(
+        self,
+        submitter: Callable[[Deps, str, WaitForCallbackContext], None],
+        *,
+        name: str,
+        deps: Sequence[TaskHandle] = (),
+        config: WaitForCallbackConfig | None = None,
+        run_if: Callable[[Deps], bool] | None = None,
+    ) -> TaskHandle[Any]: ...
+
+    def dag(
+        self,
+        register: Callable[[DagContext], object | None],
+        *,
+        name: str,
+        deps: Sequence[TaskHandle] = (),
+        config: DagConfig | None = None,
+        run_if: Callable[[Deps], bool] | None = None,
+    ) -> TaskHandle[DagResult]: ...
+```
+
+#### Java
+
+Java methods have no `deps` argument. They declare data dependencies with
+`.reads(...)` from section 3.3. Each method also has a `TypeToken<T>` overload
+where it takes `Class<T>`. Each method has an overload with the operation
+config.
+
+```java
+public interface DagContext {
+    <T> TaskHandle<T> step(
+            String name, Class<T> type, StepTaskFunction<T> fn);
+    <T> TaskHandle<T> step(
+            String name, Class<T> type, StepTaskFunction<T> fn, StepConfig config);
+
+    TaskHandle<Void> wait(String name, Duration duration);
+
+    <I, O> TaskHandle<O> invoke(
+            String name,
+            String functionName,
+            PayloadTaskFunction<I> payloadFn,
+            Class<O> resultType);
+    <I, O> TaskHandle<O> invoke(
+            String name,
+            String functionName,
+            PayloadTaskFunction<I> payloadFn,
+            Class<O> resultType,
+            InvokeConfig config);
+
+    <T> TaskHandle<T> waitForCondition(
+            String name,
+            Class<T> stateType,
+            CheckTaskFunction<T> check);
+    <T> TaskHandle<T> waitForCondition(
+            String name,
+            Class<T> stateType,
+            CheckTaskFunction<T> check,
+            WaitForConditionConfig<T> config);
+
+    <T> TaskHandle<T> runInChildContext(
+            String name, Class<T> resultType, ChildTaskFunction<T> fn);
+    <T> TaskHandle<T> runInChildContext(
+            String name,
+            Class<T> resultType,
+            ChildTaskFunction<T> fn,
+            RunInChildContextConfig config);
+
+    <I, O> TaskHandle<MapResult<O>> map(
+            String name,
+            Collection<I> items,
+            Class<O> resultType,
+            MapFunction<I, O> mapFunc);
+    <I, O> TaskHandle<MapResult<O>> map(
+            String name,
+            Collection<I> items,
+            Class<O> resultType,
+            MapFunction<I, O> mapFunc,
+            MapConfig config);
+    <I, O> TaskHandle<MapResult<O>> map(
+            String name,
+            MapItemsTaskFunction<I> items,
+            Class<O> resultType,
+            MapFunction<I, O> mapFunc);
+    <I, O> TaskHandle<MapResult<O>> map(
+            String name,
+            MapItemsTaskFunction<I> items,
+            Class<O> resultType,
+            MapFunction<I, O> mapFunc,
+            MapConfig config);
+
+    <T> TaskHandle<ParallelResult> parallel(
+            String name, List<ParallelBranch<T>> branches);
+    <T> TaskHandle<ParallelResult> parallel(
+            String name,
+            List<ParallelBranch<T>> branches,
+            ParallelConfig config);
+
+    <T> TaskHandle<T> waitForCallback(
+            String name,
+            Class<T> resultType,
+            CallbackTaskFunction submitter);
+    <T> TaskHandle<T> waitForCallback(
+            String name,
+            Class<T> resultType,
+            CallbackTaskFunction submitter,
+            WaitForCallbackConfig config);
+
+    TaskHandle<DagResult> dag(
+            String name, Consumer<DagContext> register);
+    TaskHandle<DagResult> dag(
+            String name, Consumer<DagContext> register, DagConfig config);
+}
+```
+
+The callback helper types are:
+
+```java
+@FunctionalInterface
+interface StepTaskFunction<T> {
+    T apply(Deps deps, StepContext context);
+}
+
+@FunctionalInterface
+interface PayloadTaskFunction<I> {
+    I apply(Deps deps);
+}
+
+@FunctionalInterface
+interface CheckTaskFunction<T> {
+    WaitForConditionResult<T> check(
+            Deps deps, T state, StepContext context);
+}
+
+@FunctionalInterface
+interface ChildTaskFunction<T> {
+    T apply(Deps deps, DurableContext context);
+}
+
+@FunctionalInterface
+interface MapItemsTaskFunction<I> {
+    Collection<I> items(Deps deps);
+}
+
+@FunctionalInterface
+interface CallbackTaskFunction {
+    void submit(Deps deps, String callbackId, StepContext context);
+}
+```
+
+`ParallelBranch<T>` is a DAG branch descriptor with a name, result type,
+native branch function, and optional `ParallelBranchConfig`. `MapFunction` and
+the parallel branch functions keep their native callback shapes. They do not
+receive the task's resolved deps.
+
+#### Go
+
+Go uses package functions in the `dag` package, because Go methods cannot
+declare type parameters. The entry point remains `durable.Dag`. Task handles
+and the builder belong to the `durable` package. Each function takes the DAG
+builder as its first argument.
+
+```go
+func Step[T any](
+    d *durable.DagBuilder,
+    name string,
+    deps []AnyHandle,
+    fn func(Deps, durable.StepContext) (T, error),
+    opts ...Option,
+) TaskHandle[T]
+
+func Wait(
+    d *durable.DagBuilder,
+    name string,
+    deps []AnyHandle,
+    duration time.Duration,
+    opts ...Option,
+) TaskHandle[Void]
+
+func Invoke[O, I any](
+    d *durable.DagBuilder,
+    name string,
+    functionID string,
+    deps []AnyHandle,
+    payload func(Deps) (I, error),
+    opts ...Option,
+) TaskHandle[O]
+
+func WaitForCondition[S any](
+    d *durable.DagBuilder,
+    name string,
+    deps []AnyHandle,
+    check func(Deps, durable.StepContext, S) (S, error),
+    cfg durable.ConditionConfig[S],
+    opts ...Option,
+) TaskHandle[S]
+
+func Child[O any](
+    d *durable.DagBuilder,
+    name string,
+    deps []AnyHandle,
+    fn func(Deps, durable.Context) (O, error),
+    opts ...Option,
+) TaskHandle[O]
+
+func Map[I, O any](
+    d *durable.DagBuilder,
+    name string,
+    deps []AnyHandle,
+    items []I,
+    fn func(durable.Context, I, int) (O, error),
+    opts ...Option,
+) TaskHandle[BatchResult[O]]
+
+func MapFromDeps[I, O any](
+    d *durable.DagBuilder,
+    name string,
+    deps []AnyHandle,
+    items func(Deps) ([]I, error),
+    fn func(durable.Context, I, int) (O, error),
+    opts ...Option,
+) TaskHandle[BatchResult[O]]
+
+func Parallel[O any](
+    d *durable.DagBuilder,
+    name string,
+    deps []AnyHandle,
+    branches []Branch[O],
+    opts ...Option,
+) TaskHandle[BatchResult[O]]
+
+func WaitForCallback[O any](
+    d *durable.DagBuilder,
+    name string,
+    deps []AnyHandle,
+    submitter func(Deps, durable.StepContext, string) error,
+    opts ...Option,
+) TaskHandle[O]
+
+func SubDag(
+    d *durable.DagBuilder,
+    name string,
+    deps []AnyHandle,
+    register func(sub *durable.DagBuilder) error,
+    opts ...Option,
+) TaskHandle[*DagResult]
+```
+
+`Child` is the `runInChildContext` operation. `SubDag` is the nested `dag`
+operation. `Map` takes static items. `MapFromDeps` takes an items function.
+The two map functions keep the Go type checks at compile time. `Option` is the
+common task option type. It includes `WithRunIf`, the native operation
+options, and the nested DAG options.
+
+#### Rust
+
+Rust uses builders. Each method returns a task builder. Every task builder has
+these common methods:
+
+```rust
+pub fn name(self, name: impl Into<String>) -> Self;
+pub fn deps(self, deps: &[&dyn AnyTaskHandle]) -> Self;
+pub fn after(self, deps: &[&dyn AnyTaskHandle]) -> Self;
+pub fn trigger_rule(self, rule: TriggerRule) -> Self;
+pub fn run_if<F>(self, predicate: F) -> Self
+where
+    F: Fn(&Deps) -> bool + Send + Sync + 'static;
+```
+
+Each task builder also exposes the native operation's configuration methods.
+Task builders do not implement `Future`. They do not expose `.future()`,
+`.spawn()`, or execution methods.
+
+The operation methods are:
+
+```rust
+impl DagContext {
+    pub fn step<O, F, Fut>(&self, f: F) -> StepTaskBuilder<O, F, Fut>
+    where
+        F: FnOnce(Deps, StepContext) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
+
+    pub fn wait(&self, duration: Duration) -> WaitTaskBuilder;
+
+    pub fn invoke<O, I, P>(
+        &self,
+        function_id: &str,
+        payload: P,
+    ) -> InvokeTaskBuilder<O, I, P>
+    where
+        P: FnOnce(Deps) -> Result<I, BoxError> + Send + 'static;
+
+    pub fn wait_for_condition<S, F, Fut>(
+        &self,
+        check: F,
+        initial_state: S,
+    ) -> WaitForConditionTaskBuilder<S, F, Fut>
+    where
+        F: Fn(Deps, StepContext, S) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<S, BoxError>> + Send + 'static;
+
+    pub fn run_in_child_context<O, F, Fut>(
+        &self,
+        f: F,
+    ) -> ChildTaskBuilder<O, F, Fut>
+    where
+        F: FnOnce(Deps, DurableContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
+
+    pub fn map<Items, I, O, F, Fut>(
+        &self,
+        items: Items,
+        f: F,
+    ) -> MapTaskBuilder<I, O, F, Fut>
+    where
+        Items: IntoIterator<Item = I>,
+        F: Fn(DurableContext, I, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
+
+    pub fn map_from_deps<I, O, F, Fut, G>(
+        &self,
+        items: G,
+        f: F,
+    ) -> MapTaskBuilder<I, O, F, Fut>
+    where
+        G: FnOnce(Deps) -> Result<Vec<I>, BoxError> + Send + 'static,
+        F: Fn(DurableContext, I, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
+
+    pub fn parallel<Branches, O>(
+        &self,
+        branches: Branches,
+    ) -> ParallelTaskBuilder<O>
+    where
+        Branches: IntoIterator<Item = Branch<O>>;
+
+    pub fn wait_for_callback<O, F, Fut>(
+        &self,
+        submitter: F,
+    ) -> WaitForCallbackTaskBuilder<O, F, Fut>
+    where
+        F: FnOnce(Deps, StepContext, String) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<(), BoxError>> + Send + 'static;
+
+    pub fn dag<F>(&self, register: F) -> DagTaskBuilder
+    where
+        F: FnOnce(&mut DagContext) + Send + 'static;
+}
+```
+
+The map, `map_from_deps`, and parallel builders produce `BatchResult<O>` as the
+task result. The map and parallel item functions keep their native shapes. The
+`map_from_deps` items function receives resolved deps. The nested DAG builder
+exposes the DAG configuration methods.
+
+### 3.2 Internal task path and operation builder
+
+Every public task method calls one internal registration path:
 
 ```text
 task(name, deps, build, config?) -> TaskHandle
 ```
 
-`name` identifies the task. `deps` contains data dependencies. `build` selects
-one operation. `config` contains `runIf`.
+`name` identifies the task. `deps` contains data dependencies. `build` receives
+the internal operation builder and returns one operation descriptor. `config`
+contains `runIf`.
 
-Every SDK uses this one shape. `deps` may be an empty list.
+The public method supplies the descriptor for its operation. For example, the
+public `step` method calls `task(name, deps, (op) => op.step(fn, config))`. The
+other public methods map to their matching builder operation.
+
+The `task` path, the operation builder, and the operation descriptor type are
+internal in every SDK. They are not exported. They are not part of the public
+SDK documentation. Only SDK code can call the `task` path.
+
+The one-operation errors are internal for the same reason. A public method
+supplies exactly one operation by construction. So `NONE`, `MULTIPLE`, and
+`FOREIGN` can only come from SDK code. They cannot come from developer code.
 
 The builder runs once for each `task` call. It runs synchronously during that
 call. It receives only the operation builder. It does not receive resolved deps.
@@ -214,7 +805,8 @@ The SDK checks its result before `task` returns.
 builder. The descriptor must come from a method call on that same builder. A
 second operation method call on one builder fails immediately.
 
-### 3.2 Operation builder
+The operation builder creates a descriptor. It does not start the operation.
+The scheduler starts the selected native operation later, under the task ID.
 
 The operation builder creates a descriptor. It does not start the operation.
 The scheduler starts the selected native operation later, under the task ID.
@@ -279,8 +871,10 @@ the empty object type `{}`. A no-deps callback still receives the deps object.
 
 ```ts
 // fetch: TaskHandle<"fetch", number>
-const doubled = d.task("doubled", [fetch], (op) =>
-  op.step(async (deps, _ctx): Promise<number> => deps.fetch! * 2),
+const doubled = d.step(
+  "doubled",
+  [fetch],
+  async (deps, _ctx): Promise<number> => deps.fetch! * 2,
 );
 ```
 
@@ -731,18 +1325,16 @@ item statuses, counts, and errors.
 
 ### 3.3 Task config and handles
 
-`TaskConfig` contains `runIf`:
+Task config has one optional member, `runIf`. It must be synchronous and
+deterministic. It receives resolved deps. It runs after the trigger rule
+permits the task and before the operation starts.
 
-```ts
-interface TaskConfig<TDeps extends readonly AnyTaskHandle[]> {
-  runIf?: (deps: DepsMap<TDeps>) => boolean;
-}
-```
+The per-language spelling is in section 3.1. JavaScript combines `runIf` with
+the operation config. Python uses the `run_if` keyword. Java uses
+`TaskHandle.runIf(...)`. Go uses the `WithRunIf` option. Rust uses the builder
+method `.run_if(...)`.
 
-`runIf` must be synchronous and deterministic. It receives resolved deps. It
-runs after the trigger rule permits the task and before the operation starts.
-
-`TaskHandle<TName, TResult>` has two chainable methods:
+`TaskHandle<TName, TResult>` has these chainable methods:
 
 ```ts
 interface TaskHandle<TName extends string, TResult> {
@@ -758,27 +1350,27 @@ Python uses `after(*handles)` and `trigger_rule(rule)`. Go uses `After` and
 deps. The added edges participate in the trigger rule. A later `.triggerRule`
 call replaces the earlier rule for that task.
 
-Java also has a third chainable method:
+Java also has these chainable methods:
 
 ```java
 TaskHandle<T> reads(TaskHandle<?>... deps);
+TaskHandle<T> runIf(Predicate<Deps> predicate);
 ```
 
-`reads(...)` adds data dependencies after the `task` call. It returns the same
-handle, like `.after(...)`, so calls can chain. A dependency added with `reads`
-is read through `Deps.get(handle)` and counts for the trigger rule exactly like
-a dependency in the `deps` argument. Only Java has `reads`.
+`reads(...)` adds data dependencies after the task method call. It returns the
+same handle, like `.after(...)`, so calls can chain. A dependency added with
+`reads` is read through `Deps.get(handle)` and counts for the trigger rule
+exactly like a dependency in another SDK's `deps` argument. Only Java has
+`reads`.
+
+`runIf(...)` sets the task predicate. It returns the same handle.
 
 ```java
-var fetch = d.task(
-        "fetch",
-        List.of(),
-        op -> op.step(Integer.class, (deps, stepContext) -> 10));
-var doubled = d.task(
-        "doubled",
-        List.of(),
-        op -> op.step(Integer.class, (deps, stepContext) ->
-                deps.get(fetch).orElseThrow() * 2))
+var fetch = d.step(
+        "fetch", Integer.class, (deps, stepContext) -> 10);
+var doubled = d.step(
+        "doubled", Integer.class, (deps, stepContext) ->
+                deps.get(fetch).orElseThrow() * 2)
     .reads(fetch);
 ```
 
@@ -797,30 +1389,92 @@ operation with no task operation events:
 | Builder produced no operation                 | `DagTaskOperationError`, reason `NONE`     |
 | Builder called two operation methods          | `DagTaskOperationError`, reason `MULTIPLE` |
 | Builder returned another builder's descriptor | `DagTaskOperationError`, reason `FOREIGN`  |
+| Task method called after registration closed  | `DagRegistrationClosedError`               |
+
+The three builder errors can only come from SDK code, as section 3.2 explains.
+
+Late registration is different. It can happen after tasks have started. It
+fails the DAG when the SDK detects it. Task operation events that were already
+written remain in history. Section 3.5 gives the late-registration cases.
 
 Every DAG error is also an operation error. This rule covers each registration
 error above, `DagPredicateError`, and `DagCompletionError`. The following table
 names the operation error base for each DAG error:
 
-| DAG error                   | JavaScript base         | Python base             | Java base                   | Go `errors.As` target     | Rust value       |
-| --------------------------- | ----------------------- | ----------------------- | --------------------------- | ------------------------- | ---------------- |
-| `DagInvalidTaskNameError`   | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagDuplicateTaskError`     | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagForeignDependencyError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagUnknownDependencyError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagCycleError`             | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagTaskOperationError`     | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagPredicateError`         | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagCompletionError`        | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| DAG error                    | JavaScript base         | Python base             | Java base                   | Go `errors.As` target     | Rust value       |
+| ---------------------------- | ----------------------- | ----------------------- | --------------------------- | ------------------------- | ---------------- |
+| `DagInvalidTaskNameError`    | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagDuplicateTaskError`      | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagForeignDependencyError`  | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagUnknownDependencyError`  | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagCycleError`              | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagTaskOperationError`      | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagPredicateError`          | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagCompletionError`         | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagRegistrationClosedError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 
 Java appends `Exception` to exception type names. Go returns the corresponding
 error values. Each Go value matches `*durable.OperationError` through
 `errors.As`. Rust returns the corresponding `OperationError` value. Its
 `OperationErrorKind` identifies the DAG error.
 
-The SDK must reconstruct these error types from checkpoints. A nested DAG
-registration or predicate error fails the nested task with the original error
-type.
+The SDK must reconstruct these error types from checkpoints. This includes
+`DagRegistrationClosedError`. A nested DAG registration or predicate error
+fails the nested task with the original error type.
+
+### 3.5 Context misuse and late registration
+
+#### Context misuse inside a DAG
+
+The `register` callback receives only the DAG context. A developer can still
+reach an outer `DurableContext` through a closure. Calling any operation on
+that outer context while the DAG body runs fails the execution with the SDK's
+context-usage error.
+
+This rule covers three cases:
+
+- an operation on the outer context inside `register`;
+- an operation on the outer context inside a task callback; and
+- an operation on the outer context inside a `runInChildContext` task, instead
+    of the child context that the task receives.
+
+The SDK behavior is:
+
+| SDK    | Context-usage behavior                                                                                                                          |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| JS     | `validateContextUsage` rejects a parent or sibling context. The message starts with `Context usage error` and says `parent or sibling context`. |
+| Python | The current SDK main has no equivalent guard. T2 adds a check with the same outcome.                                                            |
+| Java   | The current SDK main has no equivalent guard. T2 adds a check with the same outcome.                                                            |
+| Go     | An operation on a context that is not the innermost active context returns `ErrWrongContext`.                                                   |
+| Rust   | The SDK records a context-usage error that names the operation and the contexts. The execution fails.                                           |
+
+A step task callback receives a `StepContext`. `StepContext` has no durable
+operations. So a step callback cannot call a durable operation on its own
+context. A `runInChildContext` task callback receives a child durable context.
+It must use that child context for its operations.
+
+JavaScript also has the ESLint rule `no-nested-durable-operations`. The rule
+catches the closure case before deploy where it applies. It rejects use of the
+same context object inside its own durable operation. It does not replace the
+runtime check.
+
+#### Late registration
+
+Registration closes when `register` returns. In JavaScript, it closes when the
+callback's returned promise resolves. Calling any task method on `d` after that
+point throws `DagRegistrationClosedError`. It fails the DAG.
+
+The error covers these cases:
+
+- a task method called inside a running task;
+- a task method called after an `await` in a task callback; and
+- a task method called from a stored reference to `d`.
+
+JavaScript, Python, and Go use `DagRegistrationClosedError`. Java uses
+`DagRegistrationClosedException`. Rust returns the corresponding
+`OperationError` value, identified by `OperationErrorKind`. The error is an
+operation error. The SDK reconstructs it from checkpoints like the other DAG
+errors.
 
 ## 4. Task names and IDs
 
@@ -1060,11 +1714,15 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
 
     ```ts
     const result = await context.dag("diamond", (d) => {
-      const fetch = d.task("fetch", [], (op) =>
-        op.step(async (_deps, _ctx): Promise<number> => 10),
+      const fetch = d.step(
+        "fetch",
+        [],
+        async (_deps, _ctx): Promise<number> => 10,
       );
-      const doubled = d.task("doubled", [fetch], (op) =>
-        op.step(async (deps, _ctx): Promise<number> => deps.fetch! * 2),
+      const doubled = d.step(
+        "doubled",
+        [fetch],
+        async (deps, _ctx): Promise<number> => deps.fetch! * 2,
       );
       return { fetch, doubled };
     });
@@ -1625,14 +2283,14 @@ Every implementation task uses the following sections:
 | Task | Required sections                                                             |
 | ---- | ----------------------------------------------------------------------------- |
 | T1   | Sections 4.2 and 4.3 for explicit IDs; section 7 for native operation history |
-| T2   | Sections 2, 3, 4, and 10                                                      |
+| T2   | Sections 2, 3.1, 3.3, 3.4, 3.5, 4, and 10                                     |
 | T3   | Sections 5.1, 5.4, 6, 7.1, 7.2, 8.1, and 9.1                                  |
 | T4   | Sections 3.3, 5.1, and 6.3                                                    |
 | T5   | Sections 5.2, 5.3, 6.1, and 6.2                                               |
-| T6   | Sections 3.2, 7.2, and 8                                                      |
-| T7   | Sections 3.2, 7.2, and 9.1                                                    |
-| T8   | Sections 3.2 and 7.3                                                          |
-| T9   | Sections 3.2, 3.4, 4.2, 7.4, and 10                                           |
+| T6   | Sections 3.1, 3.2, 7.2, and 8                                                 |
+| T7   | Sections 3.1, 3.2, 7.2, and 9.1                                               |
+| T8   | Sections 3.1, 3.2, and 7.3                                                    |
+| T9   | Sections 3.1, 3.2, 3.4, 4.2, 7.4, and 10                                      |
 | T10  | Sections 6.1, 6.3, 8.2, and 9                                                 |
 | T11  | Section 6.4 and each operation callback shape in section 3.2                  |
 | T12  | Sections 1, 2, 11, and the examples in section 2.2                            |
@@ -1664,9 +2322,10 @@ defaults.
 
 ### 13.4 Java dependency convenience
 
-Java has both the `deps` argument and `TaskHandle.reads(handle...)`. Both
-declare data dependencies, read through `Deps.get(handle)`, and count for
-trigger rules exactly like an inline dependency.
+Java task methods have no `deps` argument. Java declares data dependencies with
+`TaskHandle.reads(handle...)`. The dependency is read through
+`Deps.get(handle)` and counts for trigger rules exactly like a `deps` argument
+in another SDK.
 
 ### 13.5 Cross-run task-ID conformance
 
@@ -1684,3 +2343,27 @@ The conformance suite asserts no event counts. It does not use
 Every operation callback in every SDK takes `deps` first, including JavaScript
 and tasks with no deps. A no-deps task receives an empty deps object, and
 JavaScript has no native-shape overload.
+
+### 13.8 One public method per operation
+
+The public task API has one method per operation on the DAG context. Each
+method calls the internal `task(name, deps, build, config?)` path. That path,
+the operation builder, and the operation descriptor type stay internal in
+every SDK. Go uses package functions in the `dag` package because Go methods
+cannot declare type parameters.
+
+The reasons are:
+
+1. A method per operation reads like the native operation. It needs no import.
+    It appears in autocomplete on the DAG context.
+1. A public `task` method needs a builder call inside it. That is two calls for
+    one task.
+1. Decision 13.7 removed the no-deps callback overloads. Those overloads were
+    the main cost of per-operation methods.
+1. A public `task` next to the methods gives two public ways to add one task.
+    So `task` stays internal. It can become public later without breaking
+    callers.
+
+The internal path keeps the one-operation checks. A public method supplies
+exactly one operation by construction. So the `NONE`, `MULTIPLE`, and `FOREIGN`
+errors can only come from SDK code.
