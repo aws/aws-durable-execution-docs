@@ -62,6 +62,7 @@ nav = [
   ]},
   { "SDK Reference" = [
     { "SDK Reference" = "sdk-reference/index.md" },
+    { "DAG Specification (Experimental)" = "sdk-reference/dag-spec.md" },
     { "Operations" = [
       { "Step" = "sdk-reference/operations/step.md" },
       { "Wait" = "sdk-reference/operations/wait.md" },
