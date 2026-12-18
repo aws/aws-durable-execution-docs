@@ -1095,26 +1095,35 @@ fails the nested task with the original error type.
 #### Context misuse inside a DAG
 
 The `register` callback receives only the DAG context. A developer can still
-reach an outer `DurableContext` through a closure. Calling any operation on
-that outer context while the DAG body runs fails the execution with the SDK's
-context-usage error.
+reach an outer `DurableContext` through a closure. An operation on that outer
+context while the DAG body runs is a developer error. It is the same error as
+an operation on a parent context inside a native child context.
 
-This rule covers three cases:
+The error can happen in three places:
 
 - an operation on the outer context inside `register`;
 - an operation on the outer context inside a task callback; and
 - an operation on the outer context inside a `runInChildContext` task, instead
     of the child context that the task receives.
 
-The SDK behavior is:
+The outer operation takes the outer context's next counter ID. A completed DAG
+does not run `register` on replay. So the outer operation does not run again,
+and every later operation on the outer context gets a different ID. Replay then
+fails or returns a wrong result.
 
-| SDK    | Context-usage behavior                                                                                                                          |
+The DAG adds no new check. Each SDK keeps its existing behavior for a parent
+context used inside a child context:
+
+| SDK    | Behavior                                                                                                                                        |
 | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | JS     | `validateContextUsage` rejects a parent or sibling context. The message starts with `Context usage error` and says `parent or sibling context`. |
-| Python | The current SDK main has no equivalent guard. T2 adds a check with the same outcome.                                                            |
-| Java   | The current SDK main has no equivalent guard. T2 adds a check with the same outcome.                                                            |
+| Python | No check. The SDK documents the rule.                                                                                                           |
+| Java   | No check. The SDK documents the rule.                                                                                                           |
 | Go     | An operation on a context that is not the innermost active context returns `ErrWrongContext`.                                                   |
 | Rust   | The SDK records a context-usage error that names the operation and the contexts. The execution fails.                                           |
+
+The DAG documentation states the rule: inside `register` and inside a task, use
+only `d` and the context that the task receives.
 
 A step task callback receives a `StepContext`. `StepContext` has no durable
 operations. So a step callback cannot call a durable operation on its own
@@ -1123,8 +1132,7 @@ It must use that child context for its operations.
 
 JavaScript also has the ESLint rule `no-nested-durable-operations`. The rule
 catches the closure case before deploy where it applies. It rejects use of the
-same context object inside its own durable operation. It does not replace the
-runtime check.
+same context object inside its own durable operation.
 
 #### Late registration
 
@@ -2063,3 +2071,11 @@ takes the task ID directly, as map and parallel do. The extra container changed
 serialization, error types, and replay events. So the callback task has one
 `WaitForCallback` context. The callback operation and the submitter step keep
 their native shape and counter IDs inside it.
+
+### 13.11 No new context-usage check for DAG
+
+An outer-context operation inside a DAG is the same developer error as a
+parent-context operation inside a native child context. Python and Java have no
+check for that error in native child contexts. JS, Go, and Rust have one, and it
+also covers the DAG context. So the DAG adds no check. Each SDK keeps its native
+behavior, and the DAG documentation states the rule.
