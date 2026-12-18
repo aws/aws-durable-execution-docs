@@ -65,7 +65,7 @@ The entry point runs the graph as a child context. The child context has SubType
 
     ```ts
     context.dag<
-      THandles extends Record<string, AnyTaskHandle> = Record<string, never>,
+      THandles extends Record<string, AnyTaskHandle> = Record<never, never>,
     >(
       name: string,
       register: (dagCtx: DagContext) => THandles | void | Promise<THandles | void>,
@@ -118,7 +118,9 @@ The JavaScript `register` callback returns a record of handles. The record
 provides result types only. The SDK does not use it to order or identify tasks.
 A JavaScript registration callback may be async. Each task method still runs
 synchronously when it is called. Registration closes when the callback's
-returned promise resolves.
+returned promise resolves. When the callback returns `void` or `Promise<void>`,
+`THandles` stays `Record<never, never>`, so a task result such as
+`result.tasks.someTask?.result` has type `unknown`.
 
 Python, Java, Go, and Rust use their native optional-configuration style. Go
 uses package functions because Go methods cannot declare type parameters.
@@ -316,7 +318,7 @@ export interface DagContext<TLogger extends DurableLogger = DurableLogger> {
   dag<
     TName extends string,
     TDeps extends readonly AnyTaskHandle[],
-    THandles extends Record<string, AnyTaskHandle> = Record<string, never>,
+    THandles extends Record<string, AnyTaskHandle> = Record<never, never>,
   >(
     name: TName,
     deps: TDeps,
@@ -1434,7 +1436,7 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     type ResultOf<H> = H extends TaskHandle<string, infer R> ? R : never;
 
     interface DagResult<
-      THandles extends Record<string, AnyTaskHandle> = Record<string, never>,
+      THandles extends Record<string, AnyTaskHandle> = Record<never, never>,
     > {
       readonly tasks: {
         readonly [K in keyof THandles]?: TaskExecution<ResultOf<THandles[K]>>;
