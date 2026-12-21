@@ -1850,9 +1850,11 @@ operation config can override it.
 
 `maxConcurrency` defaults to 40 when the config omits it, for top-level and
 nested DAGs. An explicit value wins. Map and parallel tasks keep their own
-native defaults. DAG adds no validation of the value. A value below 1 is
-invalid. Java does not check it at runtime, because its repository rule forbids
-that validation. The builder stores the value as given.
+native defaults.
+
+A `maxConcurrency` value below 1 is invalid. Java rejects it at build time,
+because its repository rule requires build-time validation of invalid values.
+The other SDKs document the rule and add no check.
 
 Go exposes these as `DagOption` values. Rust exposes them as builder methods.
 Java uses its builder pattern. Python uses a `DagConfig` dataclass. The
@@ -2137,6 +2139,6 @@ handles and the builder belong to the `durable` package.
 
 ### 13.16 Java `maxConcurrency` validation
 
-A `maxConcurrency` value below 1 is invalid. Java does not validate it at
-runtime, because its repository rule forbids that validation. The builder
-stores the value as given. The value is documented as invalid.
+A `maxConcurrency` value below 1 is invalid. Java rejects it at build time,
+because its repository rule requires build-time validation of invalid values.
+The other SDKs document the rule and add no check.
