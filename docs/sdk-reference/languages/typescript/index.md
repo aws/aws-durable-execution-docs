@@ -28,6 +28,20 @@ export const handler = withDurableExecution(
 
 The TypeScript SDK uses `async/await` throughout.
 
+## Run a handler from the command line
+
+The testing SDK includes the `run-durable` CLI. Install the testing SDK, then invoke the
+CLI from its package:
+
+```console
+npm install --save-dev @aws/durable-execution-sdk-js-testing
+npx --package=@aws/durable-execution-sdk-js-testing run-durable --skip-time path/to/handler.js
+```
+
+The `--package` option makes npx use the AWS-published package. See the
+[run-durable CLI guide](https://github.com/aws/aws-durable-execution-sdk-js/blob/main/packages/aws-durable-execution-sdk-js-testing/RUN_DURABLE_CLI.md)
+for all options.
+
 ## Upgrade from 2.x to 3.0
 
 Core 3.0 creates a fresh instrumentation plugin for each Lambda invocation. This isolates

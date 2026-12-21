@@ -42,6 +42,9 @@ containers. Use it for unit tests and CI.
 
 See [Authoring](authoring.md) for setup and usage.
 
+TypeScript also provides a `run-durable` CLI for running a handler without a test file.
+See [Run a handler from the command line](../sdk-reference/languages/typescript/index.md#run-a-handler-from-the-command-line).
+
 ### Cloud runner
 
 The Durable Execution Cloud Test Runner invokes a deployed Lambda function, polls for
