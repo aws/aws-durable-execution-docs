@@ -1167,6 +1167,9 @@ JavaScript, Python, and Go use `DagRegistrationClosedError`. Java uses
 operation error. The SDK reconstructs it from checkpoints like the other DAG
 errors.
 
+While the DAG runs, a late task-method call through a stored reference makes
+Rust record `DagRegistrationClosed` and fail the DAG.
+
 A stored reference can call a task method after the DAG has completed. No DAG
 is left to fail at that point. The SDK fails the execution with the same error,
 so the execution does not stay successful. Java uses
