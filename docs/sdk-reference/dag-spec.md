@@ -91,6 +91,9 @@ The entry point runs the graph as a child context. The child context has SubType
     DagResult dag(String name, Consumer<DagContext> register, DagConfig config)
     ```
 
+    The Java entry point stays package-private and returns `void` until the
+    scheduler change lands. The signatures above are the final shape.
+
 === "Go"
 
     ```go
@@ -101,6 +104,10 @@ The entry point runs the graph as a child context. The child context has SubType
         opts ...DagOption,
     ) (*DagResult, error)
     ```
+
+    `durable.Dag` stays internal until the public export change lands. Until
+    then, the entry point is reachable only through the `internal/dag` package.
+    The signature above is the final shape.
 
 === "Rust"
 
@@ -450,7 +457,7 @@ where it takes `Class<T>`. Each method has an overload with the operation
 config.
 
 ```java
-public interface DagContext {
+public final class DagContext {
     <T> TaskHandle<T> step(
             String name, Class<T> type, StepTaskFunction<T> fn);
     <T> TaskHandle<T> step(
@@ -573,7 +580,7 @@ the returned handle, like the other Java task methods. `ParallelTaskHandle`
 overrides the inherited chainable methods so they return `ParallelTaskHandle`:
 
 ```java
-public interface ParallelTaskHandle extends TaskHandle<ParallelResult> {
+public class ParallelTaskHandle extends TaskHandle<ParallelResult> {
     @Override
     ParallelTaskHandle after(TaskHandle<?>... deps);
     @Override
@@ -650,9 +657,10 @@ shapes. They do not receive the task's resolved deps.
 #### Go
 
 Go uses package functions in the `dag` package, because Go methods cannot
-declare type parameters. The entry point remains `durable.Dag`. Task handles
-and the builder belong to the `durable` package. Each function takes the DAG
-builder as its first argument.
+declare type parameters. The entry point becomes `durable.Dag` with the public
+export change. Until then, it stays internal, reachable only through the
+`internal/dag` package. Task handles and the builder belong to the `durable`
+package. Each function takes the DAG builder as its first argument.
 
 ```go
 func Step[T any](
@@ -1049,12 +1057,13 @@ var doubled = d.step(
 Registration must complete before any task starts. These errors fail the DAG
 operation with no task operation events:
 
-| Condition                                                          | Error                       |
-| ------------------------------------------------------------------ | --------------------------- |
-| Invalid task name                                                  | `DagInvalidTaskNameError`   |
-| Duplicate task name                                                | `DagDuplicateTaskError`     |
-| Handle from another DAG, or not created by this DAG's registration | `DagForeignDependencyError` |
-| Dependency cycle                                                   | `DagCycleError`             |
+| Condition                                                          | Error                        |
+| ------------------------------------------------------------------ | ---------------------------- |
+| Invalid task name                                                  | `DagInvalidTaskNameError`    |
+| Duplicate task name                                                | `DagDuplicateTaskError`      |
+| Handle from another DAG, or not created by this DAG's registration | `DagForeignDependencyError`  |
+| Dependency cycle                                                   | `DagCycleError`              |
+| Unsupported trigger rule                                           | `DagInvalidTriggerRuleError` |
 
 A foreign dependency is a handle that does not belong to this DAG. The handle
 can come from another DAG. It can also be a handle that this DAG's
@@ -1079,6 +1088,7 @@ names the operation error base for each DAG error:
 | `DagDuplicateTaskError`      | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagForeignDependencyError`  | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagCycleError`              | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagInvalidTriggerRuleError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagPredicateError`          | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagCompletionError`         | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagRegistrationClosedError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
@@ -1087,6 +1097,9 @@ Java appends `Exception` to exception type names. Go returns the corresponding
 error values. Each Go value matches `*durable.OperationError` through
 `errors.As`. Rust returns the corresponding `OperationError` value. Its
 `OperationErrorKind` identifies the DAG error.
+
+Java names `DagInvalidTriggerRuleError` as `DagInvalidTriggerRuleException`.
+Rust uses the `DagInvalidTriggerRule` variant of `OperationErrorKind`.
 
 The SDK must reconstruct these error types from checkpoints. This includes
 `DagRegistrationClosedError`. A nested DAG registration or predicate error
@@ -1153,6 +1166,12 @@ JavaScript, Python, and Go use `DagRegistrationClosedError`. Java uses
 `OperationError` value, identified by `OperationErrorKind`. The error is an
 operation error. The SDK reconstructs it from checkpoints like the other DAG
 errors.
+
+A stored reference can call a task method after the DAG has completed. No DAG
+is left to fail at that point. The SDK fails the execution with the same error,
+so the execution does not stay successful. Java uses
+`DagRegistrationClosedException`. Rust uses the corresponding
+`OperationErrorKind`.
 
 ## 4. Task names and IDs
 
@@ -1828,7 +1847,9 @@ operation config can override it.
 
 `maxConcurrency` defaults to 40 when the config omits it, for top-level and
 nested DAGs. An explicit value wins. Map and parallel tasks keep their own
-native defaults. DAG adds no validation of the value.
+native defaults. DAG adds no validation of the value. A value below 1 is
+invalid. Java does not check it at runtime, because its repository rule forbids
+that validation. The builder stores the value as given.
 
 Go exposes these as `DagOption` values. Rust exposes them as builder methods.
 Java uses its builder pattern. Python uses a `DagConfig` dataclass. The
@@ -2081,3 +2102,38 @@ parent-context operation inside a native child context. Python and Java have no
 check for that error in native child contexts. JS, Go, and Rust have one, and it
 also covers the DAG context. So the DAG adds no check. Each SDK keeps its native
 behavior, and the DAG documentation states the rule.
+
+### 13.12 Unsupported trigger rule error name
+
+An unsupported trigger rule uses `DagInvalidTriggerRuleError` in every SDK.
+Java names it `DagInvalidTriggerRuleException`. Rust uses the
+`DagInvalidTriggerRule` variant of `OperationErrorKind`. The error is an
+operation error, with the base named in section 3.4.
+
+### 13.13 Late registration after the DAG has completed
+
+A stored reference to the DAG context can call a task method after the DAG has
+completed. No DAG is left to fail. The SDK fails the execution with
+`DagRegistrationClosedError`, so the execution does not stay successful. Java
+uses `DagRegistrationClosedException`, and Rust uses the corresponding
+`OperationErrorKind`.
+
+### 13.14 Java entry point staging and concrete types
+
+The Java entry point stays package-private and returns `void` until the
+scheduler change lands. The final signature returns `DagResult`. `DagContext`
+and `ParallelTaskHandle` are concrete classes, because the Java repository
+avoids an interface with one implementation. `TaskHandle` stays non-final so
+`ParallelTaskHandle` can extend it.
+
+### 13.15 Go entry point visibility
+
+`durable.Dag` stays internal until the public export change lands. Until then,
+the entry point is reachable only through the `internal/dag` package. Task
+handles and the builder belong to the `durable` package.
+
+### 13.16 Java `maxConcurrency` validation
+
+A `maxConcurrency` value below 1 is invalid. Java does not validate it at
+runtime, because its repository rule forbids that validation. The builder
+stores the value as given. The value is documented as invalid.
