@@ -118,7 +118,7 @@ The entry point runs the graph as a child context. The child context has SubType
     ```
 
     The Rust builder requires `.name(...)`. It supports `.max_concurrency(...)`,
-    `.completion(...)`, `.default_trigger_rule(...)`, and `.nesting(...)`.
+    `.default_trigger_rule(...)`, and `.nesting(...)`.
     `max_concurrency` defaults to 40 when it is omitted. The trigger-rule change
     adds `.default_trigger_rule(...)`.
 
@@ -218,6 +218,11 @@ Code that needs several operations in one task uses `runInChildContext`. The
 task has one child-context operation. Its callback receives the child durable
 context. The callback calls its operations on that child context.
 
+The DAG context has no `dag` or `parallel` task method. To run a nested DAG or a
+parallel inside a task, register a `runInChildContext` task. Its callback
+receives resolved deps first and the child durable context second. The callback
+calls `dag` or `parallel` on that child context. `map` stays a task method.
+
 The per-language signatures are below. The `deps` argument declares data
 dependencies. Java declares them with `.reads(...)` instead. The callback
 types take `deps` first, also when the task has no data dependencies. Section
@@ -298,20 +303,6 @@ export interface DagContext<TLogger extends DurableLogger = DurableLogger> {
     config?: MapConfig<TIn, TOut> & TaskConfig<TDeps>,
   ): TaskHandle<TName, BatchResult<TOut>>;
 
-  parallel<
-    TName extends string,
-    TDeps extends readonly AnyTaskHandle[],
-    TOut,
-  >(
-    name: TName,
-    deps: TDeps,
-    branches: (
-      | ParallelFunc<TOut, TLogger>
-      | NamedParallelBranch<TOut, TLogger>
-    )[],
-    config?: ParallelConfig<TOut> & TaskConfig<TDeps>,
-  ): TaskHandle<TName, BatchResult<TOut>>;
-
   waitForCallback<
     TName extends string,
     TDeps extends readonly AnyTaskHandle[],
@@ -322,19 +313,6 @@ export interface DagContext<TLogger extends DurableLogger = DurableLogger> {
     submitter: SubmitterTaskFn<TDeps, TLogger>,
     config?: WaitForCallbackConfig<TResult> & TaskConfig<TDeps>,
   ): TaskHandle<TName, TResult>;
-
-  dag<
-    TName extends string,
-    TDeps extends readonly AnyTaskHandle[],
-    THandles extends Record<string, AnyTaskHandle> = Record<never, never>,
-  >(
-    name: TName,
-    deps: TDeps,
-    register: (
-      subDagCtx: DagContext<TLogger>,
-    ) => THandles | void | Promise<THandles | void>,
-    config?: DagConfig & TaskConfig<TDeps>,
-  ): TaskHandle<TName, DagResult<THandles>>;
 }
 ```
 
@@ -417,18 +395,6 @@ class DagContext:
         run_if: Callable[[Deps], bool] | None = None,
     ) -> TaskHandle[BatchResult[T]]: ...
 
-    def parallel(
-        self,
-        functions: Sequence[
-            Callable[[DurableContext], T] | ParallelBranch[T]
-        ],
-        *,
-        name: str,
-        deps: Sequence[TaskHandle] = (),
-        config: ParallelConfig | None = None,
-        run_if: Callable[[Deps], bool] | None = None,
-    ) -> TaskHandle[BatchResult[T]]: ...
-
     def wait_for_callback(
         self,
         submitter: Callable[[Deps, str, WaitForCallbackContext], None],
@@ -438,16 +404,6 @@ class DagContext:
         config: WaitForCallbackConfig | None = None,
         run_if: Callable[[Deps], bool] | None = None,
     ) -> TaskHandle[Any]: ...
-
-    def dag(
-        self,
-        register: Callable[[DagContext], object | None],
-        *,
-        name: str,
-        deps: Sequence[TaskHandle] = (),
-        config: DagConfig | None = None,
-        run_if: Callable[[Deps], bool] | None = None,
-    ) -> TaskHandle[DagResult]: ...
 ```
 
 #### Java
@@ -519,9 +475,6 @@ public final class DagContext {
             MapFunction<I, O> mapFunc,
             MapConfig config);
 
-    ParallelTaskHandle parallel(String name);
-    ParallelTaskHandle parallel(String name, ParallelConfig config);
-
     <T> TaskHandle<T> waitForCallback(
             String name,
             Class<T> resultType,
@@ -531,11 +484,6 @@ public final class DagContext {
             Class<T> resultType,
             CallbackTaskFunction submitter,
             WaitForCallbackConfig config);
-
-    TaskHandle<DagResult> dag(
-            String name, Consumer<DagContext> register);
-    TaskHandle<DagResult> dag(
-            String name, Consumer<DagContext> register, DagConfig config);
 }
 ```
 
@@ -574,86 +522,8 @@ interface CallbackTaskFunction {
 }
 ```
 
-`ParallelTaskHandle` extends `TaskHandle<ParallelResult>`. It mirrors the
-native `ParallelDurableFuture`. `parallel(name)` registers the task. The caller
-then adds branches with `branch(...)`. Data dependencies use `.reads(...)` on
-the returned handle, like the other Java task methods. `ParallelTaskHandle`
-overrides the inherited chainable methods so they return `ParallelTaskHandle`:
-
-```java
-public class ParallelTaskHandle extends TaskHandle<ParallelResult> {
-    @Override
-    ParallelTaskHandle after(TaskHandle<?>... deps);
-    @Override
-    ParallelTaskHandle triggerRule(TriggerRule rule);
-    @Override
-    ParallelTaskHandle reads(TaskHandle<?>... deps);
-    @Override
-    ParallelTaskHandle runIf(Predicate<Deps> predicate);
-
-    <T> ParallelBranchHandle<T> branch(
-            String name, Class<T> resultType, Function<DurableContext, T> fn);
-    <T> ParallelBranchHandle<T> branch(
-            String name, TypeToken<T> resultType, Function<DurableContext, T> fn);
-    <T> ParallelBranchHandle<T> branch(
-            String name,
-            Class<T> resultType,
-            Function<DurableContext, T> fn,
-            ParallelBranchConfig config);
-    <T> ParallelBranchHandle<T> branch(
-            String name,
-            TypeToken<T> resultType,
-            Function<DurableContext, T> fn,
-            ParallelBranchConfig config);
-}
-```
-
-A branch is part of the parallel task. It has no task handle. `branch(...)`
-returns a `ParallelBranchHandle<T>` instead:
-
-```java
-public interface ParallelBranchHandle<T> {}
-```
-
-`ParallelBranchHandle<T>` carries the branch result type. It is not a
-dependency. `ParallelResult` remains the parallel task result, with aggregate
-counts and statuses. A parallel task can have branches with different result
-types. So `ParallelResult` cannot carry each branch value. The branch handle
-supplies the result type for the `Deps.get` read path below.
-
-`Deps` reads a branch value from a dependent task. The dependent task must
-include the parallel task in `reads(...)`:
-
-```java
-var p = d.parallel("p");
-var count = p.branch("count", Integer.class, ctx -> 10);
-var label = p.branch("label", String.class, ctx -> "items");
-var summary = d.step(
-        "summary", String.class,
-        (deps, ctx) -> deps.get(label).orElseThrow() + ": "
-                + deps.get(count).orElseThrow())
-    .reads(p);
-```
-
-`deps.get(count)` returns the branch value. Section 3.2 defines the
-`Deps.get(ParallelBranchHandle<T>)` overload and its empty-result cases.
-
-`DagResult` has no branch accessor. Section 6.4 gives the Java result API.
-
-The covariant overrides keep the parallel type through the chain:
-
-```java
-var fetch = d.step("fetch", Integer.class, (deps, ctx) -> 10);
-ParallelBranchHandle<String> a = d.parallel("p")
-        .after(fetch)
-        .triggerRule(TriggerRule.ALL_SUCCESS)
-        .reads(fetch)
-        .runIf(deps -> deps.get(fetch).isPresent())
-        .branch("a", String.class, ctx -> "x");
-```
-
-`MapFunction` and the parallel branch functions keep their native callback
-shapes. They do not receive the task's resolved deps.
+`MapFunction` keeps its native callback shape. The map items function is the
+map task's deps-aware callback.
 
 #### Go
 
@@ -715,14 +585,6 @@ func Map[I, O any](
     opts ...Option,
 ) TaskHandle[BatchResult[O]]
 
-func Parallel[O any](
-    d *durable.DagBuilder,
-    name string,
-    deps []AnyHandle,
-    branches []Branch[O],
-    opts ...Option,
-) TaskHandle[BatchResult[O]]
-
 func WaitForCallback[O any](
     d *durable.DagBuilder,
     name string,
@@ -730,23 +592,12 @@ func WaitForCallback[O any](
     submitter func(Deps, durable.StepContext, string) error,
     opts ...Option,
 ) TaskHandle[O]
-
-func SubDag(
-    d *durable.DagBuilder,
-    name string,
-    deps []AnyHandle,
-    register func(sub *durable.DagBuilder) error,
-    opts ...Option,
-) TaskHandle[*DagResult]
 ```
 
-`RunInChildContext` is the `runInChildContext` operation. `SubDag` is the
-nested `dag` operation. `SubDag` is the one naming exception. The name
-`dag.Dag` would repeat the package name. `Map` takes an items function. The
-items function receives resolved deps. It returns the items to map over. This
-keeps the Go type checks at compile time. `Option` is the common task option
-type. It includes `WithRunIf`, the native operation options, and the nested DAG
-options.
+`RunInChildContext` is the `runInChildContext` operation. `Map` takes an items
+function. The items function receives resolved deps. It returns the items to
+map over. This keeps the Go type checks at compile time. `Option` is the common
+task option type. It includes `WithRunIf` and the native operation options.
 
 #### Rust
 
@@ -813,13 +664,6 @@ impl DagContext {
         F: Fn(DurableContext, I, usize) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<O, BoxError>> + Send + 'static;
 
-    pub fn parallel<Branches, O>(
-        &self,
-        branches: Branches,
-    ) -> ParallelTaskBuilder<O>
-    where
-        Branches: IntoIterator<Item = Branch<O>>;
-
     pub fn wait_for_callback<O, F, Fut>(
         &self,
         submitter: F,
@@ -827,17 +671,12 @@ impl DagContext {
     where
         F: FnOnce(Deps, StepContext, String) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<(), BoxError>> + Send + 'static;
-
-    pub fn dag<F>(&self, register: F) -> DagTaskBuilder
-    where
-        F: FnOnce(&mut DagContext) + Send + 'static;
 }
 ```
 
-The map and parallel builders produce `BatchResult<O>` as the task result. The
-map items function receives resolved deps. It returns the items to map over.
-The map and parallel item functions keep their native shapes. The nested DAG
-builder exposes the DAG configuration methods.
+The map builder produces `BatchResult<O>` as the task result. The map items
+function receives resolved deps. It returns the items to map over. The map
+function keeps its native shape.
 
 ### 3.2 Internal task path
 
@@ -867,9 +706,7 @@ Each public method maps to one native operation:
 | `waitForCondition`  | Wait for condition | Check function, wait-for-condition config                  |
 | `runInChildContext` | Child context      | Child function, optional child config                      |
 | `map`               | Map                | Items or items function, map function, optional map config |
-| `parallel`          | Parallel           | Branches, optional parallel config                         |
 | `waitForCallback`   | Wait for callback  | Submitter, optional wait-for-callback config               |
-| `dag`               | Nested DAG         | Registration callback, optional DAG config                 |
 
 Python and Rust use snake_case for multiword method names.
 
@@ -939,25 +776,10 @@ method signature lets a type checker infer `T` from the handle.
 
 ```java
 <T> Optional<T> get(TaskHandle<T> handle);
-<T> Optional<T> get(ParallelBranchHandle<T> branch);
 ```
 
-The task overload's optional contains the result only when the dependency
-succeeded. It is empty for a `FAILED` or `SKIPPED` dependency.
-
-The branch overload reads one branch of a parallel task. The parallel task
-must be a data dependency of the callback's task. The optional is present only
-when the parallel task `SUCCEEDED` and the named branch succeeded. It is empty
-for every other parallel-task status, including `STARTED`, and for a branch
-that did not succeed. It is also empty when the parallel task is not a data
-dependency. A trigger rule such as `ALL_DONE` can run a task whose parallel
-dependency did not succeed. The callback then sees an empty optional, the same
-as `get(TaskHandle<T>)` for a `FAILED` or `SKIPPED` dependency. The branch
-handle supplies the result type `T`.
-
-The branch value comes from the branch's own child operation record, the same
-way native Java `ParallelDurableFuture` branch futures replay. A
-completed-DAG replay does not run `register`, so it performs no branch read.
+The optional contains the result only when the dependency succeeded. It is
+empty for a `FAILED` or `SKIPPED` dependency.
 
 **Go.** `Get` is a generic package function, because Go methods cannot declare
 type parameters:
@@ -986,14 +808,14 @@ impl Deps {
 
 `get` returns a clone of the result for a successful dependency. It returns
 `TaskFailed` for a `FAILED` dependency and `TaskSkipped` for a `SKIPPED`
-dependency. `SkipReason` is `TRIGGER_RULE` or `RUN_IF_PREDICATE`. `DepsError`
+dependency. `SkipReason` is `TRIGGER_RULE`, `UPSTREAM_FAILED`, or
+`RUN_IF_PREDICATE`. `DepsError`
 implements `std::error::Error`, so a callback can use `deps.get(&fetch)?`.
 
 A failed or skipped data dependency has no entry in resolved deps. A callback
 must not receive a stale or fabricated value for it.
 
-A wait duration cannot depend on a task result. A parallel branch keeps the
-native branch function shape. It does not receive the task's resolved deps.
+A wait duration cannot depend on a task result.
 
 ### 3.3 Task config and handles
 
@@ -1025,6 +847,11 @@ Python uses `after(*handles)` and `trigger_rule(rule)`. Go uses `After` and
 deps. The added edges participate in the trigger rule. A later `.triggerRule`
 call replaces the earlier rule for that task.
 
+The chainable methods work only while registration is open. `.after`,
+`.triggerRule`, `.runIf`, and Java `.reads` called after registration closes
+throw `DagRegistrationClosedError`. Java throws
+`DagRegistrationClosedException`. Rust records nothing, as section 3.5 states.
+
 Java declares all four chainable methods:
 
 ```java
@@ -1038,14 +865,9 @@ TaskHandle<T> runIf(Predicate<Deps> predicate);
 same handle, like `.after(...)`, so calls can chain. A dependency added with
 `reads` is read through `Deps.get(handle)` and counts for the trigger rule
 exactly like a dependency in another SDK's `deps` argument. Only Java has
-`reads`.
+`reads`. `reads` is the general Java data-dependency API for every task method.
 
 `runIf(...)` sets the task predicate. It returns the same handle.
-
-A handle subtype overrides all four methods when the chain must keep the subtype.
-`ParallelTaskHandle` is the only such subtype in this specification. It returns
-`ParallelTaskHandle` from all four methods. Section 3.1 shows the overrides and a
-compile-valid parallel chain.
 
 ```java
 var fetch = d.step(
@@ -1088,9 +910,8 @@ A task method called after registration closes throws
 late-registration cases.
 
 Every DAG error is also an operation error. This rule covers every
-registration error, `DagPredicateError`, and `DagCompletionError`. The
-following table
-names the operation error base for each DAG error:
+registration error and `DagPredicateError`. The following table names the
+operation error base for each DAG error:
 
 | DAG error                    | JavaScript base         | Python base             | Java base                   | Go `errors.As` target     | Rust value       |
 | ---------------------------- | ----------------------- | ----------------------- | --------------------------- | ------------------------- | ---------------- |
@@ -1099,7 +920,6 @@ names the operation error base for each DAG error:
 | `DagForeignDependencyError`  | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagCycleError`              | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagPredicateError`          | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagCompletionError`         | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagRegistrationClosedError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | none             |
 
 Java appends `Exception` to exception type names. Go returns the corresponding
@@ -1111,8 +931,7 @@ Rust has no `DagRegistrationClosedError`, because a late Rust call returns no
 error. Section 3.5 gives the Rust behavior.
 
 The SDK must reconstruct these error types from checkpoints. This includes
-`DagRegistrationClosedError` in the SDKs that have it. A nested DAG registration or predicate error
-fails the nested task with the original error type.
+`DagRegistrationClosedError` in the SDKs that have it.
 
 ### 3.5 Context misuse and late registration
 
@@ -1130,10 +949,11 @@ The error can happen in three places:
 - an operation on the outer context inside a `runInChildContext` task, instead
     of the child context that the task receives.
 
-The outer operation takes the outer context's next counter ID. A completed DAG
-does not run `register` on replay. So the outer operation does not run again,
-and every later operation on the outer context gets a different ID. Replay then
-fails or returns a wrong result.
+The outer operation takes the outer context's next counter ID. Replay of a
+completed DAG runs `register` but starts no task (section 8.2). So an outer
+operation inside a task callback does not run again, and every later operation
+on the outer context gets a different ID. Replay then fails or returns a wrong
+result.
 
 The DAG adds no new check. Each SDK keeps its existing behavior for a parent
 context used inside a child context:
@@ -1170,9 +990,13 @@ The error covers these cases:
 - a task method called after an `await` in a task callback; and
 - a task method called from a stored reference to `d`.
 
-The DAG documentation states the rule: do not keep the DAG context after
-`register` returns. A task method called after that throws
+The same error covers the chainable handle methods. `.after`, `.triggerRule`,
+`.runIf`, and Java `.reads` called after registration closes throw
 `DagRegistrationClosedError`.
+
+The DAG documentation states the rule: do not keep the DAG context or a task
+handle for registration after `register` returns. A task method or chainable
+handle method called after that throws `DagRegistrationClosedError`.
 
 JavaScript, Python, and Go use `DagRegistrationClosedError`. Java uses
 `DagRegistrationClosedException`. The error is an operation error. The SDK
@@ -1180,7 +1004,8 @@ reconstructs it from checkpoints like the other DAG errors.
 
 Rust has no `DagRegistrationClosedError`. Rust `.name(...)` returns no error.
 After registration closes it records nothing and returns a handle that the
-scheduler never sees.
+scheduler never sees. Rust `.after`, `.trigger_rule`, and `.run_if` called after
+registration closes also record nothing.
 
 ## 4. Task names and IDs
 
@@ -1194,6 +1019,12 @@ A task name must:
 
 The substring check is case-sensitive. It prevents a task name from creating an
 ambiguous ID boundary.
+
+A task name allows only `A-Z`, `a-z`, `0-9`, and `_`. A UUID or an ARN contains
+other characters, such as `-` and `:`. So a name built from such an ID must be
+mapped to the allowed characters by the caller. The DAG documentation states
+the rule: the mapping must not map two different IDs to the same name. A
+duplicate name fails registration with `DagDuplicateTaskError`.
 
 ### 4.2 IDs
 
@@ -1234,12 +1065,12 @@ The covered operations and their explicit-ID behavior are:
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Step, wait, invoke, waitForCondition | The whole operation runs under the supplied ID.                                                                                                            |
 | Child context                        | The child context runs under the supplied ID.                                                                                                              |
-| Map, parallel                        | Only the map or parallel container takes the supplied ID. Items and branches keep their native counter IDs inside that container.                          |
+| Map                                  | Only the map container takes the supplied ID. Items keep their native counter IDs inside that container.                                                   |
 | Callback                             | The wait-for-callback context takes the supplied ID, as a child context does. The callback operation and the submitter step keep the shape in section 7.3. |
 
-For map and parallel, the container supplies the task's stable identity in
-history. The item and branch IDs remain counter-based within the container, as
-they are for native map and parallel. For callback, the wait-for-callback
+For map, the container supplies the task's stable identity in history. The
+item IDs remain counter-based within the container, as they are for native
+map. For callback, the wait-for-callback
 context supplies the task's stable identity. The callback operation and the
 submitter step keep their native counter IDs inside that context.
 
@@ -1257,24 +1088,24 @@ claims no operation ID during registration.
 
 The scheduler tracks all registered tasks. A task becomes ready when its last
 data or ordering dependency reaches a terminal state. `SUCCEEDED`, `FAILED`,
-and `SKIPPED` are terminal. `STARTED` is not terminal. A task with no
-dependencies becomes ready when registration finishes.
+and `SKIPPED` are the terminal states. A task with no dependencies becomes
+ready when registration finishes.
 
 Ready tasks run concurrently up to `maxConcurrency`. The default is 40 when the
 DAG config omits it. This default applies to top-level and nested DAGs. An
-explicit value wins. A native map or parallel task keeps its own concurrency
-default.
+explicit value wins. A native map task keeps its own concurrency default.
 
-When several tasks become ready at the same moment, the scheduler starts them
-in registration order, up to `maxConcurrency`. If `maxConcurrency` prevents
-some of them from starting, the remaining tasks start in registration order as
-slots become available. The start events of tasks that become ready together
-follow registration order and are part of the contract. The completion order of
-concurrent tasks is not part of the contract.
+A running task holds one `maxConcurrency` slot until its operation finishes.
+This includes a wait, callback, or invoke task that suspends the invocation.
+So a DAG with `maxConcurrency` 1 and a long wait task starts no other task
+until the wait finishes.
+
+The order in which ready tasks start is not part of the contract. The
+completion order of concurrent tasks is not part of the contract.
 
 A failed task does not stop independent tasks. The scheduler drains all work
-that can still run. A default DAG therefore runs every task whose trigger rule
-allows it, even after another task fails.
+that can still run. So a DAG runs every task whose trigger rule allows it, even
+after another task fails.
 
 A skip writes no operation events. It still releases downstream scheduling, so
 a skip can cascade through default `ALL_SUCCESS` tasks.
@@ -1282,21 +1113,31 @@ a skip can cascade through default `ALL_SUCCESS` tasks.
 ### 5.2 Trigger rules
 
 The trigger rule uses the terminal states of all upstream data and ordering
-dependencies. The six rules are:
+dependencies.
 
-| Rule          | Runs when                                                    | Empty upstream set |
-| ------------- | ------------------------------------------------------------ | ------------------ |
-| `ALL_SUCCESS` | Every upstream task succeeded                                | Runs               |
-| `ALL_FAILED`  | Every upstream task failed, and at least one upstream exists | Does not run       |
-| `ALL_DONE`    | Every upstream task is terminal                              | Runs               |
-| `ANY_SUCCESS` | At least one upstream task succeeded                         | Does not run       |
-| `ANY_FAILED`  | At least one upstream task failed                            | Does not run       |
-| `NONE_FAILED` | No upstream task failed                                      | Runs               |
+An upstream task **counts as failed** in two cases:
 
-`ALL_SUCCESS`, `ALL_FAILED`, `ALL_DONE`, and `NONE_FAILED` require all upstream
-tasks to be terminal before evaluation. `ANY_SUCCESS` and `ANY_FAILED` use the
-same scheduler barrier, then test whether any upstream has the requested state.
-`ANY_FAILED` and `ALL_FAILED` require at least one upstream.
+- its status is `FAILED`; or
+- its status is `SKIPPED` with skip reason `UPSTREAM_FAILED`.
+
+A `SKIPPED` upstream with skip reason `RUN_IF_PREDICATE` or `TRIGGER_RULE` does
+not count as failed. Section 5.3 defines the skip reasons.
+
+The six rules are:
+
+| Rule          | Runs when                                                              | Empty upstream set |
+| ------------- | ---------------------------------------------------------------------- | ------------------ |
+| `ALL_SUCCESS` | Every upstream task succeeded                                          | Runs               |
+| `ALL_FAILED`  | Every upstream task counts as failed, and at least one upstream exists | Does not run       |
+| `ALL_DONE`    | Every upstream task is terminal                                        | Runs               |
+| `ANY_SUCCESS` | At least one upstream task succeeded                                   | Does not run       |
+| `ANY_FAILED`  | At least one upstream task counts as failed                            | Does not run       |
+| `NONE_FAILED` | No upstream task counts as failed                                      | Runs               |
+
+All six rules require all upstream tasks to be terminal before evaluation.
+`ANY_SUCCESS` and `ANY_FAILED` use the same scheduler barrier, then test
+whether any upstream has the requested state. `ANY_FAILED` and `ALL_FAILED`
+require at least one upstream.
 
 `ALL_SUCCESS` is the default. `defaultTriggerRule` in DAG config changes the
 default for tasks that do not call `.triggerRule(...)`. The trigger-rule change
@@ -1305,26 +1146,70 @@ neither.
 
 ### 5.3 `runIf` and skip reasons
 
+A skipped task has one of three skip reasons:
+
+| Skip reason        | Meaning                                                                 |
+| ------------------ | ----------------------------------------------------------------------- |
+| `UPSTREAM_FAILED`  | The trigger rule is not met, and at least one upstream counts as failed |
+| `TRIGGER_RULE`     | The trigger rule is not met, and no upstream counts as failed           |
+| `RUN_IF_PREDICATE` | The trigger rule is met, and `runIf` returned false                     |
+
 The scheduler evaluates the trigger rule first. If the rule is not met, the task
-is `SKIPPED` with skip reason `TRIGGER_RULE`.
+is `SKIPPED`. Its skip reason is `UPSTREAM_FAILED` when at least one upstream
+counts as failed. Otherwise its skip reason is `TRIGGER_RULE`.
 
 If the trigger rule is met and `runIf` returns false, the task is `SKIPPED` with
 skip reason `RUN_IF_PREDICATE`. Its operation does not start.
 
+`UPSTREAM_FAILED` is a skip reason, not a task status. The task status is
+`SKIPPED`. A failure therefore propagates through a chain of skips. For example:
+
+1. `charge` fails.
+1. `fulfill` uses `ALL_SUCCESS` on `charge`. Its rule is not met, and `charge`
+    counts as failed. So `fulfill` is `SKIPPED` with skip reason
+    `UPSTREAM_FAILED`.
+1. `notify` uses `NONE_FAILED` on `fulfill`. `fulfill` counts as failed. So
+    `notify` is `SKIPPED` with skip reason `UPSTREAM_FAILED`.
+1. `refund` uses `ANY_FAILED` on `fulfill`. `fulfill` counts as failed. So
+    `refund` runs.
+
+```ts
+const result = await context.dag("order", (d) => {
+  const charge = d.step("charge", [], async (_deps, _ctx) => {
+    throw new Error("card declined");
+  });
+  const fulfill = d.step("fulfill", [charge], async (_deps, _ctx) => "shipped");
+  const notify = d
+    .step("notify", [fulfill], async (_deps, _ctx) => "sent")
+    .triggerRule("NONE_FAILED");
+  const refund = d
+    .step("refund", [fulfill], async (_deps, _ctx) => "refunded")
+    .triggerRule("ANY_FAILED");
+  return { charge, fulfill, notify, refund };
+});
+// charge: FAILED
+// fulfill: SKIPPED, UPSTREAM_FAILED
+// notify: SKIPPED, UPSTREAM_FAILED
+// refund: SUCCEEDED
+```
+
 If `runIf` throws, the DAG aborts with `DagPredicateError`. The task gets no
 terminal state. The scheduler starts no more tasks. The DAG container records
-the failure. Compensation tasks must not run because of this abort. A nested
-DAG reports `DagPredicateError` as the failed nested task's error.
+the failure. Compensation tasks must not run because of this abort.
 
 A throwing predicate is a deterministic code error. It is not a failed task
 outcome. So the DAG does not convert it to `COMPLETED_WITH_FAILURES`.
+
+A skip writes no operation checkpoint. So until the DAG checkpoint exists, the
+scheduler evaluates trigger rules and `runIf` again on each invocation. The
+DAG documentation states the rule: `runIf` and every input that a trigger rule
+or `runIf` reads must be deterministic.
 
 ### 5.4 Operation failures
 
 A native operation failure makes the task `FAILED`. The task error is the native
 operation error, such as `StepError`, `InvokeError`, or `ChildContextError`.
-The scheduler still drains other runnable tasks unless early completion stops
-it.
+The scheduler still drains other runnable tasks.
 
 The DAG operation itself succeeds and returns `DagResult` when task failures
 were drained. The caller can inspect `failed()` or call `throwIfError()`.
@@ -1335,19 +1220,19 @@ were drained. The caller can inspect `failed()` or call `throwIfError()`.
 
 A task outcome has these fields:
 
-| Field        | Meaning                                                 |
-| ------------ | ------------------------------------------------------- |
-| `name`       | Task name                                               |
-| `status`     | `SUCCEEDED`, `FAILED`, `SKIPPED`, or `STARTED`          |
-| `result`     | Result of a successful task                             |
-| `error`      | Native error of a failed task                           |
-| `skipReason` | `TRIGGER_RULE` or `RUN_IF_PREDICATE` for a skipped task |
+| Field        | Meaning                                                                     |
+| ------------ | --------------------------------------------------------------------------- |
+| `name`       | Task name                                                                   |
+| `status`     | `SUCCEEDED`, `FAILED`, or `SKIPPED`                                         |
+| `result`     | Result of a successful task                                                 |
+| `error`      | Native error of a failed task                                               |
+| `skipReason` | `UPSTREAM_FAILED`, `TRIGGER_RULE`, or `RUN_IF_PREDICATE` for a skipped task |
 
-`STARTED` means that the task was running when early completion ended the DAG.
-A task that never started has no outcome. A skipped task has an outcome even
-though it has no operation checkpoint. `name` and `status` are always present.
-Only the status-dependent field is present: `result` for `SUCCEEDED`, `error`
-for `FAILED`, and `skipReason` for `SKIPPED`.
+The scheduler drains every task, so every registered task has an outcome when
+the DAG returns. A skipped task has an outcome even though it has no operation
+checkpoint. `name` and `status` are always present. Only the status-dependent
+field is present: `result` for `SUCCEEDED`, `error` for `FAILED`, and
+`skipReason` for `SKIPPED`.
 
 ### 6.2 Common result members
 
@@ -1361,58 +1246,34 @@ Every SDK exposes these concepts:
 - `succeeded()`, `failed()`, and `skipped()` collections;
 - `throwIfError()`.
 
-`totalCount` includes registered tasks that never started. `STARTED` and
-never-started tasks do not count as successes, failures, or skips. So the three
-outcome counts can be less than `totalCount` after early completion.
+Every registered task has an outcome. So `totalCount` equals the sum of
+`successCount`, `failureCount`, and `skippedCount`.
 
 `succeeded()`, `failed()`, and `skipped()` return task outcomes in registration
-order. Each outcome includes the task name. A `STARTED` outcome appears only in
-the per-task result collection. Read
-that collection with `result.tasks[name]` in TypeScript,
-`result.results[name]` in Python, `result.getTask(name, type)` in Java,
-`durable.TaskByName[T](result, name)` in Go, or `result.task(name)` in Rust.
+order. Each outcome includes the task name. The per-task result collection
+holds every outcome. Read that collection with `result.tasks[name]` in
+TypeScript, `result.results[name]` in Python, `result.getTask(name, type)` in
+Java, `durable.TaskByName[T](result, name)` in Go, or `result.task(name)` in
+Rust.
 
 `throwIfError()` throws the first failed task's native error in registration
-order. When no task failed and `completionReason` is
-`CUSTOM_COMPLETION_FAILED`, it throws the DAG completion error described below.
-It returns normally in every other case. Skips and `STARTED` outcomes do not
-make it throw.
+order. It returns normally when no task failed. Skips do not make it throw.
 
-A custom completion predicate can mark the DAG as failed without failing any
-task. Native map and parallel surface this case with a batch completion error.
-DAG uses its own completion error:
-
-| SDK    | DAG completion error     |
-| ------ | ------------------------ |
-| JS     | `DagCompletionError`     |
-| Python | `DagCompletionError`     |
-| Java   | `DagCompletionException` |
-| Go     | `DagCompletionError`     |
-| Rust   | `DagCompletionError`     |
-
-The error carries `completionReason`, which is `CUSTOM_COMPLETION_FAILED`.
-Java uses the `Exception` suffix, as section 3.4 requires. The SDK reconstructs
-this error from the checkpointed `completionReason`. The checkpoint does not
-store it as a separate task error. A completed DAG replays `completionReason`
-from its DAG checkpoint, and `throwIfError()` constructs the same error.
+A DAG has no completion config. For a hedge or a partial success, use a `map`
+task with `minSuccessful` or another map completion config. The map task then
+succeeds or fails as one DAG task.
 
 ### 6.3 Completion reasons
 
 The completion reasons are:
 
-| Reason                        | Meaning                                                    |
-| ----------------------------- | ---------------------------------------------------------- |
-| `ALL_COMPLETED`               | All registered tasks became terminal and no task failed    |
-| `COMPLETED_WITH_FAILURES`     | All runnable work drained and at least one task failed     |
-| `MIN_SUCCESSFUL_REACHED`      | `minSuccessful` stopped the scheduler early                |
-| `FAILURE_TOLERANCE_EXCEEDED`  | A configured failure tolerance stopped the scheduler early |
-| `CUSTOM_COMPLETION_SUCCEEDED` | `shouldComplete` stopped the scheduler with success        |
-| `CUSTOM_COMPLETION_FAILED`    | `shouldComplete` stopped the scheduler with failure        |
+| Reason                    | Meaning                                                 |
+| ------------------------- | ------------------------------------------------------- |
+| `ALL_COMPLETED`           | All registered tasks became terminal and no task failed |
+| `COMPLETED_WITH_FAILURES` | All registered tasks became terminal and a task failed  |
 
-`COMPLETED_WITH_FAILURES` does not throw by itself. `CUSTOM_COMPLETION_FAILED`
-does not require a failed task. `throwIfError()` throws the DAG completion
-error for that reason even when every task succeeded or was skipped. An empty
-DAG returns `ALL_COMPLETED`, with all counts equal to zero.
+`COMPLETED_WITH_FAILURES` does not throw by itself. An empty DAG returns
+`ALL_COMPLETED`, with all counts equal to zero.
 
 ### 6.4 Per-language access
 
@@ -1444,9 +1305,9 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     Each task entry is a `TaskExecution<T>`:
 
     ```ts
-    type TaskStatus = "SUCCEEDED" | "FAILED" | "SKIPPED" | "STARTED";
+    type TaskStatus = "SUCCEEDED" | "FAILED" | "SKIPPED";
 
-    type SkipReason = "TRIGGER_RULE" | "RUN_IF_PREDICATE";
+    type SkipReason = "UPSTREAM_FAILED" | "TRIGGER_RULE" | "RUN_IF_PREDICATE";
 
     interface TaskExecution<T> {
       readonly name: string;
@@ -1485,8 +1346,8 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     ```
 
     The SDK builds `tasks` with `Object.create(null)`. So task names such as
-    `__proto__` and `constructor` are ordinary keys. A task that never started
-    has no key. `result`, `error`, and `skipReason` are `undefined` unless the
+    `__proto__` and `constructor` are ordinary keys. Every registered task has
+    a key. `result`, `error`, and `skipReason` are `undefined` unless the
     status is `SUCCEEDED`, `FAILED`, or `SKIPPED`, respectively. The SDK
     exposes task outcomes only through `tasks`.
 
@@ -1514,8 +1375,8 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     `DurableExecutionsError`, the base class of all SDK exceptions.
 
     `TaskStatus` and `SkipReason` are string enums with the values in section
-    6.1. `DagResult.results` is a `dict[str, TaskExecution]`. A missing key
-    means the task never started. `result`, `error`, and `skip_reason` are
+    6.1. `DagResult.results` is a `dict[str, TaskExecution]` with one key per
+    registered task. `result`, `error`, and `skip_reason` are
     `None` unless the status is `SUCCEEDED`, `FAILED`, or `SKIPPED`,
     respectively. The result also exposes `success_count`, `failure_count`,
     `skipped_count`, `total_count`, `completion_reason`, `succeeded()`,
@@ -1543,25 +1404,18 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     It is the base class of `StepException`, `InvokeException`,
     `ChildContextFailedException`, and the other operation exceptions.
 
-    `getTask` returns an empty optional only when the task never started:
+    `getTask` returns an empty optional only when no task has that name:
 
     ```java
     <T> Optional<TaskExecution<T>> getTask(String name, Class<T> type);
     <T> Optional<TaskExecution<T>> getTask(String name, TypeToken<T> type);
     ```
 
-    A `STARTED` task returns a present `TaskExecution` whose three optional
-    fields are empty. `TaskStatus` uses `SUCCEEDED`, `FAILED`, `SKIPPED`, and
-    `STARTED`. `SkipReason` uses `TRIGGER_RULE` and `RUN_IF_PREDICATE`. Java
+    `TaskStatus` uses `SUCCEEDED`, `FAILED`, and `SKIPPED`. `SkipReason` uses
+    `UPSTREAM_FAILED`, `TRIGGER_RULE`, and `RUN_IF_PREDICATE`. Java
     also exposes `succeeded()`, `failed()`, `skipped()`, `successCount()`,
     `failureCount()`, `skippedCount()`, `totalCount()`, `completionReason()`,
     and `throwIfError()`.
-
-    A parallel branch is not a task. `DagResult` has no branch accessor. Java
-    reads a branch value only inside a dependent task, through
-    `deps.get(branchHandle)` (section 3.2). The other SDKs read a branch value
-    from the parallel task's `BatchResult`. Java keeps `ParallelResult` to
-    aggregate counts and statuses, so `DagResult` stores no branch values.
 
 === "Go"
 
@@ -1583,8 +1437,7 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     func TaskByName[T any](res *DagResult, name string) (TaskExecution[T], bool)
     ```
 
-    `TaskByName` returns `false` only when the task never started. It returns
-    `true` for a `STARTED` task. `Result` is the zero value unless the task
+    `TaskByName` returns `false` only when no task has that name. `Result` is the zero value unless the task
     succeeded. `Err` is nil unless the task failed. For a failed task, `Err`
     holds the native operation error, such as `*StepError`, `*InvokeError`, or
     `*ChildContextError`. `errors.As` also matches every operation error as
@@ -1616,21 +1469,17 @@ DAG returns `ALL_COMPLETED`, with all counts equal to zero.
     }
     ```
 
-    `task` returns `None` only when the task never started. It returns `Some`
-    with `TaskStatus::Started` for a running task that early completion
-    abandoned. `result`, `error`, and `skip_reason` are `Some` only for
+    `task` returns `None` only when no task has that name. `result`, `error`, and `skip_reason` are `Some` only for
     `Succeeded`, `Failed`, and `Skipped`, respectively. `T` follows the SDK's
     serdes convention and implements `DeserializeOwned`. The task error uses
     `OperationError`, the error type that every Rust operation future returns.
-    `TaskStatus` uses `Succeeded`, `Failed`, `Skipped`, and `Started`.
-    `SkipReason` uses `TriggerRule` and `RunIfPredicate`. `DagResult` also
+    `TaskStatus` uses `Succeeded`, `Failed`, and `Skipped`. `SkipReason` uses
+    `UpstreamFailed`, `TriggerRule`, and `RunIfPredicate`. `DagResult` also
     exposes `succeeded()`, `failed()`, `skipped()`, `success_count()`,
     `failure_count()`, `skipped_count()`, `total_count()`,
     `completion_reason()`, and `throw_if_error()`.
 
-Typed access uses the task name. It does not use a handle after `dag()`
-returns. A completed DAG can replay from its checkpoint without running
-`register`, so a handle variable outside `register` may be unassigned.
+Typed access uses the task name. It does not take a task handle.
 
 ## 7. Execution history
 
@@ -1653,17 +1502,14 @@ operation name. There is no per-task wrapper.
 | Wait for condition | Step events, SubType `WaitForCondition`, name = task name                                                          |
 | Child context      | Context events, SubType `RunInChildContext`, name = task name                                                      |
 | Map                | Context events, SubType `Map`, name = task name                                                                    |
-| Parallel           | Context events, SubType `Parallel`, name = task name                                                               |
 | Callback           | A `WaitForCallback` context, name = task name, with the native callback operation and submitter step (section 7.3) |
-| Nested DAG         | Context events, SubType `Dag`, name = task name                                                                    |
 
-Map iterations and parallel branches follow the native map and parallel history
-rules. `nesting` controls whether those child contexts are checkpointed or
-virtual. The DAG scheduler does not add another wrapper around them.
+Map iterations follow the native map history rules. `nesting` controls whether
+those child contexts are checkpointed or virtual. The DAG scheduler does not
+add another wrapper around them.
 
 A child context failure is recorded as `ChildContextError`, as it is for a
-standalone child context. A nested DAG registration or predicate error is an
-operation error and retains its original DAG error type.
+standalone child context.
 
 ### 7.3 Callback task
 
@@ -1679,92 +1525,21 @@ ContextStarted   SubType=WaitForCallback  Name=<task>  Id=<task id>  ParentId=<d
 The inner step runs the submitter. The callback operation has no name of its
 own. The task name belongs to the wait-for-callback context.
 
-### 7.4 Nested DAG
+### 7.4 Nested DAG or parallel inside a task
 
-The nested task is a `Dag` container under the outer DAG container. Its name is
-the task name. Inner task operations have the nested container as `ParentId`.
-The nested task result is a `DagResult`.
+A nested DAG or a parallel runs inside a `runInChildContext` task (section 3.1).
+The task is a `RunInChildContext` context under the DAG container. Its name is
+the task name. The nested `dag` or `parallel` call adds its native container
+under that child context, with the native counter ID of the child context. The
+task result is the child callback's return value.
 
 ## 8. Checkpoint format and replay
 
-### 8.1 Normal result
+### 8.1 Checkpoint format
 
-The DAG container checkpoints a serialized `DagResult`. The payload has this
+The DAG container has one checkpoint format. The checkpoint stores task
+statuses only. It stores no task result and no task error. The payload has this
 JSON schema:
-
-```json
-{
-  "tasks": [
-    {
-      "name": "fetch",
-      "status": "SUCCEEDED",
-      "resultKind": "plain",
-      "result": 10
-    },
-    {
-      "name": "charge",
-      "status": "FAILED",
-      "error": {
-        "errorType": "StepError",
-        "errorMessage": "card declined",
-        "errorData": null,
-        "stackTrace": ["..."]
-      }
-    },
-    {
-      "name": "refund",
-      "status": "SKIPPED",
-      "skipReason": "TRIGGER_RULE"
-    },
-    {
-      "name": "enrich",
-      "status": "STARTED"
-    }
-  ],
-  "successCount": 1,
-  "failureCount": 1,
-  "skippedCount": 1,
-  "totalCount": 4,
-  "completionReason": "MIN_SUCCESSFUL_REACHED"
-}
-```
-
-The `tasks` array is in registration order. It has one entry per task that
-started or was skipped. A task that never started has no entry.
-
-The entry fields are:
-
-- `name`, a string;
-- `status`, one of `SUCCEEDED`, `FAILED`, `SKIPPED`, or `STARTED`;
-- `resultKind`, required for `SUCCEEDED`, one of `plain`, `map`, `parallel`, or
-    `dag`;
-- `result`, required for `SUCCEEDED`, the serialized result or `null` for a
-    void operation;
-- `error`, required for `FAILED`, the serialized native error;
-- `skipReason`, required for `SKIPPED`, one of `TRIGGER_RULE` or
-    `RUN_IF_PREDICATE`.
-
-`resultKind` tells the SDK how to deserialize `result`. `plain` is the native
-operation result. `map` and `parallel` are the serialized `BatchResult`. `dag`
-is a serialized `DagResult` using this schema. The error object has
-`errorType` (string or null), `errorMessage` (string or null), `errorData`
-(string or null), and `stackTrace` (an array of strings or null). Each SDK maps
-these fields to its native error type.
-
-The top-level fields are `successCount`, `failureCount`, `skippedCount`, and
-`totalCount`, all non-negative integers, and `completionReason`, one of the
-strings in section 6.3. The serialized payload must preserve native result and
-error types through the SDK's serdes.
-
-A completed DAG replays from this checkpoint without running `register`.
-
-### 8.2 Large results
-
-The checkpoint size limit is the SDK's existing checkpoint limit.
-
-When the serialized `DagResult` exceeds that limit, the DAG checkpoint stores an
-SDK-owned envelope instead of the per-task results and errors. The envelope has
-this JSON schema:
 
 ```json
 {
@@ -1772,75 +1547,66 @@ this JSON schema:
     { "name": "fetch", "status": "SUCCEEDED" },
     { "name": "charge", "status": "FAILED" },
     {
-      "name": "refund",
+      "name": "fulfill",
       "status": "SKIPPED",
-      "skipReason": "TRIGGER_RULE"
+      "skipReason": "UPSTREAM_FAILED"
     }
   ],
-  "startedTaskNames": ["enrich"],
   "successCount": 1,
   "failureCount": 1,
   "skippedCount": 1,
-  "totalCount": 4,
-  "completionReason": "MIN_SUCCESSFUL_REACHED"
+  "totalCount": 3,
+  "completionReason": "COMPLETED_WITH_FAILURES"
 }
 ```
 
-The `tasks` array has one entry for every terminal task, in registration order.
-It records `name` and `status`, plus `skipReason` for a skipped task. It does
-not contain `result`, `error`, or `resultKind`. A failed task's error is read
-from its own operation checkpoint during replay.
+The `tasks` array is in registration order. It has one entry per registered
+task.
 
-`startedTaskNames` contains the names of tasks whose status is `STARTED`, in
-registration order. The field is present even when it is empty, and its
-presence identifies the envelope. A task that never started appears in neither
-`tasks` nor `startedTaskNames`.
+The entry fields are:
 
-The checkpoint also requests child replay, using the SDK's existing
-`ReplayChildren` mechanism or its equivalent.
+- `name`, a string;
+- `status`, one of `SUCCEEDED`, `FAILED`, or `SKIPPED`;
+- `skipReason`, required for `SKIPPED` and absent otherwise, one of
+    `UPSTREAM_FAILED`, `TRIGGER_RULE`, or `RUN_IF_PREDICATE`.
 
-On replay, every SDK runs the DAG body again. This rule includes JavaScript. The
-SDK runs `register` and the scheduler again. Each task operation reads its own
-checkpoint instead of running its body. Tasks with no operation checkpoint
-recompute their skip state from the deterministic registration and predicates.
-The scheduler starts no task that the envelope does not record as terminal or
-list in `startedTaskNames`. A `STARTED` task's operation can finish during the
-rerun. Its downstream tasks do not start, even when that completion makes them
-ready.
+The top-level fields are `successCount`, `failureCount`, `skippedCount`, and
+`totalCount`, all non-negative integers, and `completionReason`, one of the
+strings in section 6.3.
 
-The rerun runs `register` again. A reading task whose body runs in the rerun,
-such as a `STARTED` task whose operation finishes, reads the branch value from
-that branch's child operation record. The envelope adds no branch payload.
+A task result or error is stored only in that task's own operation checkpoint.
+So the DAG checkpoint size grows with the number of tasks, not with result
+sizes. The DAG checkpoint always requests child replay, using the SDK's
+existing `ReplayChildren` mechanism or its equivalent. Child replay loads each
+task's operation checkpoint when the DAG replays.
 
-The SDK then builds the `DagResult` from the envelope, not from the rerun's
-outcomes:
+### 8.2 Replay
 
-1. The envelope counts and `completionReason` replace the computed counts and
-    reason.
-1. For each entry in the envelope's `tasks`, the status and skip reason come
-    from the envelope. A `SUCCEEDED` task's result comes from that task's own
-    operation checkpoint. A `FAILED` task's error comes from its own operation
-    checkpoint. Registration supplies the task kind, so the SDK can deserialize
-    the result without a `resultKind` field in the envelope.
-1. Each name in `startedTaskNames` has status `STARTED`. It keeps that status
-    even when its operation checkpoint finished during the original run. It has
-    no result or error.
-1. A task absent from the envelope has no outcome. It stays absent even when
-    the rerun computes a skip state for it. For example, the envelope records
-    `enrich` in `startedTaskNames`, and `notify` depends on `enrich`. The
-    `enrich` operation finishes during the rerun. `notify` is absent from the
-    envelope, so the scheduler does not start it, and the `DagResult` omits it.
+A completed DAG has a DAG checkpoint. Every SDK replays a completed DAG with
+the same steps:
 
-These rules preserve early completion and the never-started omissions. They
-also make the large-result guarantee hold. Every terminal status and skip
-reason is in the envelope. Every successful result and failed error is in the
-task's own checkpoint. The envelope does not need to duplicate those payloads.
+1. The SDK runs `register`. Registration supplies each task's kind and result
+    type.
+1. For each `SUCCEEDED` task in the DAG checkpoint, the SDK reads the result
+    from that task's own operation checkpoint.
+1. For each `FAILED` task in the DAG checkpoint, the SDK reads the native error
+    from that task's own operation checkpoint.
+1. For each `SKIPPED` task, the status and skip reason come from the DAG
+    checkpoint. A skipped task has no operation checkpoint.
+1. The counts and `completionReason` come from the DAG checkpoint.
 
-An SDK must not reconstruct a large `DagResult` only from per-task checkpoints
-without rerunning the body. That would give JavaScript different behavior from
-the other SDKs.
+Replay of a completed DAG starts no task. It evaluates no trigger rule and no
+`runIf`. A `SUCCEEDED` or `FAILED` task with no operation checkpoint is a
+replay error. The SDK reports it with its existing non-deterministic execution
+error.
 
-## 9. Configuration and completion
+A DAG without a DAG checkpoint has not completed. On the next invocation the
+SDK runs `register` and the scheduler again. Each task operation that already
+has a checkpoint replays from it, as the native operation does. The scheduler
+evaluates trigger rules and `runIf` again, so section 5.3 requires them to be
+deterministic.
+
+## 9. Configuration
 
 ### 9.1 DAG config
 
@@ -1849,19 +1615,17 @@ the other SDKs.
 | Field                | Meaning                                                                    |
 | -------------------- | -------------------------------------------------------------------------- |
 | `maxConcurrency`     | Maximum number of task operations running at once. Default 40 when omitted |
-| `completionConfig`   | Early-completion rules                                                     |
 | `defaultTriggerRule` | Default trigger rule for tasks without an explicit rule                    |
-| `nesting`            | Default nesting for map and parallel tasks                                 |
+| `nesting`            | Default nesting for map tasks                                              |
 
 `defaultTriggerRule` is added with the trigger-rule change, not with the
 registration change.
 
-`nesting` uses the existing `NESTED` and `FLAT` values. A map or parallel
-operation config can override it.
+`nesting` uses the existing `NESTED` and `FLAT` values. A map operation config
+can override it.
 
 `maxConcurrency` defaults to 40 when the config omits it, for top-level and
-nested DAGs. An explicit value wins. Map and parallel tasks keep their own
-native defaults.
+nested DAGs. An explicit value wins. Map tasks keep their own native defaults.
 
 A `maxConcurrency` value below 1 is invalid. Java rejects it at build time,
 because its repository rule requires build-time validation of invalid values.
@@ -1879,103 +1643,19 @@ per-language `maxConcurrency` shapes are:
 | Go     | A `DagOption` that sets the limit       |
 | Rust   | `.max_concurrency(n)`                   |
 
-### 9.2 Completion config
-
-`completionConfig` reuses the existing map and parallel completion concepts:
-
-- `minSuccessful`;
-- `toleratedFailureCount`;
-- `toleratedFailurePercentage`;
-- `shouldComplete`, where the SDK supports custom completion for map and
-    parallel.
-
-`shouldComplete` is mutually exclusive with the threshold fields. The existing
-SDK validation rules apply to each field. The SDKs do not share one validation
-range. For example, JavaScript accepts `minSuccessful: 0`. DAG adds no
-validation rule.
-
-A DAG without `completionConfig` drains all runnable tasks. Its completion
-reason is `ALL_COMPLETED` when no task failed, or `COMPLETED_WITH_FAILURES` when
-at least one task failed.
-
-The scheduler evaluates a configured completion rule after each task becomes
-terminal. A rule can complete the DAG before all tasks start. Then the scheduler
-starts no new tasks.
-
-For a custom predicate, the scheduler passes a DAG-specific completion
-snapshot. Native map and parallel completion status types are not reused. Those
-types count successful and failed items only, and cannot represent skipped or
-started tasks.
-
-The TypeScript shape is:
-
-```ts
-interface DagCompletionSnapshot {
-  readonly successCount: number;
-  readonly failureCount: number;
-  readonly skippedCount: number;
-  readonly startedCount: number;
-  readonly totalCount: number;
-  readonly taskStatuses: Readonly<Record<string, TaskStatus>>;
-}
-```
-
-The counts have these meanings:
-
-- `successCount`, `failureCount`, and `skippedCount` count tasks in those
-    terminal states;
-- `startedCount` counts tasks that are running at the evaluation point;
-- `totalCount` counts all registered tasks.
-
-`taskStatuses` has one entry for every task that has a status at the evaluation
-point, including `STARTED` tasks. A task that never started is absent. The SDK
-builds the JavaScript object with `Object.create(null)`, so every valid task
-name is an ordinary key.
-
-The per-language snapshot types are:
-
-| SDK    | Snapshot type           | Per-task status access                          |
-| ------ | ----------------------- | ----------------------------------------------- |
-| JS     | `DagCompletionSnapshot` | `taskStatuses[taskName]`                        |
-| Python | `DagCompletionSnapshot` | `task_statuses[task_name]`                      |
-| Java   | `DagCompletionSnapshot` | `taskStatuses().get(taskName)`                  |
-| Go     | `DagCompletionSnapshot` | `TaskStatuses[taskName]`                        |
-| Rust   | `DagCompletionSnapshot` | `task_status(task_name)`, returning an `Option` |
-
-Python uses the field names `success_count`, `failure_count`, `skipped_count`,
-`started_count`, `total_count`, and `task_statuses`. Go uses the exported field
-names `SuccessCount`, `FailureCount`, `SkippedCount`, `StartedCount`,
-`TotalCount`, and `TaskStatuses`. Rust uses the same snake_case fields as
-Python and exposes `task_status`. Java exposes the TypeScript field names as
-record accessors.
-
-`shouldComplete` returns the SDK's native completion decision type. A
-completing decision with success sets `CUSTOM_COMPLETION_SUCCEEDED`. A
-completing decision with failure sets `CUSTOM_COMPLETION_FAILED`. The predicate
-must be deterministic and must not start durable operations.
-
-### 9.3 Early completion outcomes
-
-After early completion:
-
-- tasks already running have status `STARTED`;
-- tasks that never started have no outcome;
-- successful, failed, and skipped tasks keep their outcomes;
-- `totalCount` remains the number of registered tasks;
-- the completion reason records the rule that stopped the scheduler.
-
-A task that is running when the DAG completes can have a native operation
-checkpoint in progress. Its `DagResult` status is still `STARTED`.
+`DagConfig` has no completion config. A DAG always runs every task that its
+trigger rules allow. For a hedge or a partial success, use `minSuccessful` or
+another completion config on a `map` task (section 6.2).
 
 ## 10. Error behavior
 
 Registration and predicate errors fail the DAG operation. They do not produce a
 successful `DagResult` for that DAG.
 
-A nested DAG is also a task operation in its parent DAG. A nested registration
-or predicate error fails that task. The task error keeps the original DAG error
-type. Section 3.4 makes each DAG error an operation error. So the parent task's
-`error` field can hold the original DAG error.
+A nested DAG runs inside a `runInChildContext` task (section 3.1). A nested
+registration or predicate error fails the nested `dag` call. If the child
+callback does not catch that error, the task fails with the native child-context
+error, as section 7.2 states.
 
 Task operation errors are task outcomes. They do not fail the DAG operation
 when the scheduler can return a `DagResult`. The caller chooses whether to call
@@ -2009,14 +1689,14 @@ Every implementation task uses the following sections:
 | ---- | ----------------------------------------------------------------------------- |
 | T1   | Sections 4.2 and 4.3 for explicit IDs; section 7 for native operation history |
 | T2   | Sections 2, 3.1, 3.2, 3.3, 3.4, 3.5, 4, 10, and 13.9                          |
-| T3   | Sections 5.1, 5.4, 6, 7.1, 7.2, 8.1, and 9.1                                  |
+| T3   | Sections 5.1, 5.4, 6, 7.1, 7.2, 8, and 9.1                                    |
 | T4   | Sections 3.3, 5.1, and 6.3                                                    |
 | T5   | Sections 5.2, 5.3, 6.1, and 6.2                                               |
 | T6   | Sections 3.1, 3.2, 7.2, and 8                                                 |
-| T7   | Sections 3.1, 3.2, 7.2, and 9.1                                               |
+| T7   | Sections 3.1, 3.2, 7.2, 7.4, and 9.1                                          |
 | T8   | Sections 3.1, 3.2, and 7.3                                                    |
-| T9   | Sections 3.1, 3.2, 3.4, 4.2, 7.4, and 10                                      |
-| T10  | Sections 6.1, 6.3, 8.2, and 9                                                 |
+| T9   | Sections 3.1, 7.4, and 10 for a nested DAG inside a child-context task        |
+| T10  | None. Section 9 has no completion config, and section 8 has one format        |
 | T11  | Section 6.4 and each operation callback shape in section 3.2                  |
 | T12  | Sections 1, 2, 11, and the examples in section 2.2                            |
 
@@ -2028,27 +1708,26 @@ change adds `triggerRule`, the `TriggerRule` type, and `defaultTriggerRule`.
 This section records the decisions that the earlier open questions held. Each
 decision is part of this specification. No open items remain.
 
-### 13.1 Large-result replay
+### 13.1 Replay of a completed DAG
 
-Every SDK, including JavaScript, reruns the DAG body when a result exceeds the
-checkpoint size limit. The envelope keeps every task's status, skip reason, and
-`startedTaskNames`. Results and errors come from each task's own checkpoint.
-A Java task that reads a branch during the rerun reads the branch's child
-operation record. The envelope stores no branch values.
-Each SDK exposes one per-task outcome lookup. It distinguishes `STARTED` from a
-task that never started.
+Every SDK, including JavaScript, replays a completed DAG the same way. The SDK
+runs `register`. It reads each `SUCCEEDED` or `FAILED` task's result or error
+from that task's own operation checkpoint. It reads each skip from the DAG
+checkpoint. It starts no task and evaluates no trigger rule or `runIf`.
+Decision 13.20 gives the reason. Each SDK exposes one per-task outcome lookup.
 
 ### 13.2 Trigger rule names and empty upstreams
 
 The six trigger rules are `ALL_SUCCESS`, `ALL_DONE`, `ALL_FAILED`,
 `ANY_FAILED`, `ANY_SUCCESS`, and `NONE_FAILED`. The empty-upstream table in
-section 5.2 stands.
+section 5.2 stands. `ALL_FAILED`, `ANY_FAILED`, and `NONE_FAILED` test whether
+an upstream counts as failed. `ALL_SUCCESS`, `ANY_SUCCESS`, and `ALL_DONE` do
+not use that test. Decision 13.18 gives the reason.
 
 ### 13.3 Default concurrency
 
 `maxConcurrency` defaults to 40 when it is omitted, for top-level and nested
-DAGs. An explicit value wins. Map and parallel tasks keep their native
-defaults.
+DAGs. An explicit value wins. Map tasks keep their native defaults.
 
 ### 13.4 Java dependency convenience
 
@@ -2072,7 +1751,11 @@ The conformance suite asserts no event counts. It does not use
 
 Every operation callback in every SDK takes `deps` first, including JavaScript
 and tasks with no deps. A no-deps task receives an empty deps object, and
-JavaScript has no native-shape overload.
+JavaScript has no native-shape overload. The rule has no exception. The DAG
+context has no `parallel` task method, so no parallel branch function is a task
+callback. A map task's deps-aware callback is its items function. The map
+function keeps its native shape because it runs per item inside the native map
+operation.
 
 ### 13.8 One public method per operation
 
@@ -2109,7 +1792,7 @@ name, and the public method passes it.
 ### 13.10 Callback task without an outer container
 
 The native wait-for-callback operation is already a named child context. It
-takes the task ID directly, as map and parallel do. The extra container changed
+takes the task ID directly, as map does. The extra container changed
 serialization, error types, and replay events. So the callback task has one
 `WaitForCallback` context. The callback operation and the submitter step keep
 their native shape and counter IDs inside it.
@@ -2132,20 +1815,20 @@ trigger-rule validation and no trigger-rule error.
 ### 13.13 Late registration after `register` returns
 
 A task method called after registration closes throws
-`DagRegistrationClosedError` at the call. The DAG context must not be kept after
+`DagRegistrationClosedError` at the call. `.after`, `.triggerRule`, `.runIf`,
+and Java `.reads` called after registration closes throw the same error. The
+DAG context and task handles must not be used for registration after
 `register` returns. The SDK records nothing on execution state and adds no
 replay handling. Java uses `DagRegistrationClosedException`. Rust has no
-`DagRegistrationClosedError`. Rust `.name(...)` returns no error. After
-registration closes it records nothing and returns a handle that the scheduler
-never sees.
+`DagRegistrationClosedError`. Rust `.name(...)`, `.after`, `.trigger_rule`, and
+`.run_if` return no error. After registration closes they record nothing.
 
 ### 13.14 Java entry point staging and concrete types
 
 The Java entry point stays package-private and returns `void` until the
 scheduler change lands. The final signature returns `DagResult`. `DagContext`
-and `ParallelTaskHandle` are concrete classes, because the Java repository
-avoids an interface with one implementation. `TaskHandle` stays non-final so
-`ParallelTaskHandle` can extend it.
+and `TaskHandle` are concrete classes, because the Java repository avoids an
+interface with one implementation.
 
 ### 13.15 Go entry point visibility
 
@@ -2165,3 +1848,75 @@ A caught registration error leaves the DAG in a state the SDK does not check.
 The SDK adds no first-error record and no check at close. The documentation
 states the rule: do not catch errors from DAG task methods inside `register`.
 This keeps fewer states and matches 13.11.
+
+### 13.18 `UPSTREAM_FAILED` skip reason
+
+A task skipped by its trigger rule after an upstream failure had the same skip
+reason as a task skipped for any other trigger-rule reason. So `ANY_FAILED`
+did not run after such a skip, and a failure did not reach a compensation task
+two levels down. The DAG adds the skip reason `UPSTREAM_FAILED` and the term "counts as
+failed" (section 5.2). It adds no task status. All six trigger rules stay. So
+the DAG keeps three task states and gains one skip reason.
+
+### 13.19 One checkpoint format
+
+The DAG checkpoint stores only per-task `name`, `status`, and `skipReason`,
+plus counts and `completionReason`. Each result and error is already in its
+task's own operation checkpoint. So the DAG checkpoint does not need a copy,
+and it needs no size threshold. One format means one replay path. The DAG
+checkpoint always requests `ReplayChildren`, so replay can read each task's
+checkpoint.
+
+### 13.20 Replay without a scheduler
+
+A completed DAG replays by running `register` and reading task checkpoints
+(section 8.2). Replay starts no task and evaluates no trigger rule or `runIf`.
+The earlier rerun rules let a started task finish during replay and kept its
+downstream tasks from starting. Those rules existed only for early completion
+and the large-result format. Both are removed. So replay has one path in every
+SDK. A `SUCCEEDED` or `FAILED` task with no operation checkpoint is a replay
+error.
+
+### 13.21 No `dag` or `parallel` task methods
+
+The DAG context has no `dag` or `parallel` task method. A `runInChildContext`
+task can call `ctx.dag` or `ctx.parallel` on its child context. That gives the
+same behavior with an operation that already exists. The removal also removes
+the Java `ParallelTaskHandle`, `ParallelBranchHandle`, `branch(...)`, and
+`Deps.get(ParallelBranchHandle)`. Java `.reads(...)` stays, because it is the
+general Java data-dependency API for every task method (decision 13.4). So
+decision 13.7 holds with no exception. `map` stays a task method.
+
+### 13.22 No DAG completion config
+
+A DAG always runs every task that its trigger rules allow. The DAG has no
+`completionConfig`, `minSuccessful`, tolerated failures, `shouldComplete`,
+`DagCompletionSnapshot`, `DagCompletionError`, or `STARTED` task status. The
+completion reasons are `ALL_COMPLETED` and `COMPLETED_WITH_FAILURES`.
+`throwIfError()` throws the first failed task's native error. A hedge or a
+partial success uses completion config on a `map` task. So every registered
+task has an outcome, and the DAG has fewer states and one replay path.
+
+### 13.23 Start order is not part of the contract
+
+Ready tasks run concurrently up to `maxConcurrency`. The order in which ready
+tasks start is not part of the contract. A start-order rule constrained every
+SDK's scheduler and needed its own conformance tests. The completion order of
+concurrent tasks was already outside the contract. So start order is also
+outside the contract.
+
+### 13.24 Documented rules
+
+These rules are stated in the documentation. The SDK adds no check for them:
+
+- `runIf` and every trigger-rule input must be deterministic. The scheduler
+    evaluates skips again on each invocation until the DAG checkpoint exists.
+- A task name allows only `A-Z`, `a-z`, `0-9`, and `_`. A caller that builds
+    names from IDs such as UUIDs or ARNs maps them to those characters. The
+    mapping must not create duplicate names.
+- A wait, callback, or invoke task holds a `maxConcurrency` slot until it
+    finishes.
+
+`.after`, `.triggerRule`, `.runIf`, and Java `.reads` called after registration
+closes throw `DagRegistrationClosedError`, as decision 13.13 states. Rust
+records nothing. These rules add no new state.
