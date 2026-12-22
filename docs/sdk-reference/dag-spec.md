@@ -1079,6 +1079,10 @@ registration closes.
 Do not catch errors from DAG task methods inside `register`. A caught
 registration error leaves the DAG in a state the SDK does not check.
 
+Rust task methods return no error. Rust records a registration failure and
+reports it from the awaited DAG operation. When several failures occur, the
+DAG reports the first one.
+
 A task method called after registration closes throws
 `DagRegistrationClosedError` at the call. Section 3.5 gives the
 late-registration cases.
@@ -1096,15 +1100,18 @@ names the operation error base for each DAG error:
 | `DagCycleError`              | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagPredicateError`          | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagCompletionError`         | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagRegistrationClosedError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
+| `DagRegistrationClosedError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | none             |
 
 Java appends `Exception` to exception type names. Go returns the corresponding
 error values. Each Go value matches `*durable.OperationError` through
 `errors.As`. Rust returns the corresponding `OperationError` value. Its
 `OperationErrorKind` identifies the DAG error.
 
+Rust has no `DagRegistrationClosedError`, because a late Rust call returns no
+error. Section 3.5 gives the Rust behavior.
+
 The SDK must reconstruct these error types from checkpoints. This includes
-`DagRegistrationClosedError`. A nested DAG registration or predicate error
+`DagRegistrationClosedError` in the SDKs that have it. A nested DAG registration or predicate error
 fails the nested task with the original error type.
 
 ### 3.5 Context misuse and late registration
@@ -1168,13 +1175,12 @@ The DAG documentation states the rule: do not keep the DAG context after
 `DagRegistrationClosedError`.
 
 JavaScript, Python, and Go use `DagRegistrationClosedError`. Java uses
-`DagRegistrationClosedException`. Rust returns the corresponding
-`OperationError` value, identified by `OperationErrorKind`. The error is an
-operation error. The SDK reconstructs it from checkpoints like the other DAG
-errors.
+`DagRegistrationClosedException`. The error is an operation error. The SDK
+reconstructs it from checkpoints like the other DAG errors.
 
-Rust `.name(...)` returns no error. After registration closes it records
-nothing and returns a handle that the scheduler never sees.
+Rust has no `DagRegistrationClosedError`. Rust `.name(...)` returns no error.
+After registration closes it records nothing and returns a handle that the
+scheduler never sees.
 
 ## 4. Task names and IDs
 
@@ -2128,8 +2134,8 @@ trigger-rule validation and no trigger-rule error.
 A task method called after registration closes throws
 `DagRegistrationClosedError` at the call. The DAG context must not be kept after
 `register` returns. The SDK records nothing on execution state and adds no
-replay handling. Java uses `DagRegistrationClosedException`, and Rust uses the
-existing `DagRegistrationClosed` path. Rust `.name(...)` returns no error. After
+replay handling. Java uses `DagRegistrationClosedException`. Rust has no
+`DagRegistrationClosedError`. Rust `.name(...)` returns no error. After
 registration closes it records nothing and returns a handle that the scheduler
 never sees.
 
