@@ -1113,6 +1113,12 @@ once with `configureSerdes`.
 
 === "TypeScript"
 
+    `defaultSerdes` applies to step, child-context and waitForCondition results. It does
+    not apply to `invoke`. The invoked function reads its event and writes its result as
+    plain JSON, so an invoke uses JSON unless the call sets `payloadSerdes` or
+    `resultSerdes`. It does not apply to callbacks either; set
+    `defaultCallbackDeserializer` for those.
+
     ```typescript
     --8<-- "examples/typescript/sdk-reference/serialization/filesystem-serdes-default.ts"
     ```

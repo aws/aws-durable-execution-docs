@@ -6,8 +6,9 @@ import {
 
 export const handler = withDurableExecution(
   async (event: { customerId: string }, context: DurableContext) => {
-    // Configure once. Every step result, child-context result, invoke result,
-    // and waitForCondition result in this handler is now stored on /mnt/s3.
+    // Configure once. Every step result, child-context result and
+    // waitForCondition result in this handler is now stored on /mnt/s3.
+    // invoke keeps plain JSON unless the call sets payloadSerdes or resultSerdes.
     context.configureSerdes({
       defaultSerdes: createFileSystemSerdes("/mnt/s3"),
     });
