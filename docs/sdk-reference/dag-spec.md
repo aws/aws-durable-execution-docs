@@ -119,7 +119,8 @@ The entry point runs the graph as a child context. The child context has SubType
 
     The Rust builder requires `.name(...)`. It supports `.max_concurrency(...)`,
     `.completion(...)`, `.default_trigger_rule(...)`, and `.nesting(...)`.
-    `max_concurrency` defaults to 40 when it is omitted.
+    `max_concurrency` defaults to 40 when it is omitted. The trigger-rule change
+    adds `.default_trigger_rule(...)`.
 
 The JavaScript `register` callback returns a record of handles. The record
 provides result types only. The SDK does not use it to order or identify tasks.
@@ -1014,6 +1015,9 @@ interface TaskHandle<TName extends string, TResult> {
 }
 ```
 
+The registration change adds `after`. The trigger-rule change adds
+`triggerRule` and the `TriggerRule` type.
+
 Python uses `after(*handles)` and `trigger_rule(rule)`. Go uses `After` and
 `TriggerRule`. Rust uses `after` and `trigger_rule`.
 
@@ -1054,27 +1058,29 @@ var doubled = d.step(
 
 ### 3.4 Registration errors
 
-Registration must complete before any task starts. These errors fail the DAG
-operation with no task operation events:
+Registration must complete before any task starts. A registration error throws
+at once from the call that caused it. No task operation events are written.
 
-| Condition                                                          | Error                        |
-| ------------------------------------------------------------------ | ---------------------------- |
-| Invalid task name                                                  | `DagInvalidTaskNameError`    |
-| Duplicate task name                                                | `DagDuplicateTaskError`      |
-| Handle from another DAG, or not created by this DAG's registration | `DagForeignDependencyError`  |
-| Dependency cycle                                                   | `DagCycleError`              |
-| Unsupported trigger rule                                           | `DagInvalidTriggerRuleError` |
+| Condition                                                          | Error                       |
+| ------------------------------------------------------------------ | --------------------------- |
+| Invalid task name                                                  | `DagInvalidTaskNameError`   |
+| Duplicate task name                                                | `DagDuplicateTaskError`     |
+| Handle from another DAG, or not created by this DAG's registration | `DagForeignDependencyError` |
+| Dependency cycle                                                   | `DagCycleError`             |
 
 A foreign dependency is a handle that does not belong to this DAG. The handle
 can come from another DAG. It can also be a handle that this DAG's
 registration did not create.
 
 `.after(...)` and Java `.reads(...)` can add edges after the task method
-returns. Cycle validation must include those edges.
+returns. Cycle validation must include those edges. The cycle check runs when
+registration closes.
 
-Late registration fails with `DagRegistrationClosedError`. It can happen after
-tasks have started. It fails the DAG when the SDK detects it. Task operation
-events that were already written remain in history. Section 3.5 gives the
+Do not catch errors from DAG task methods inside `register`. A caught
+registration error leaves the DAG in a state the SDK does not check.
+
+A task method called after registration closes throws
+`DagRegistrationClosedError` at the call. Section 3.5 gives the
 late-registration cases.
 
 Every DAG error is also an operation error. This rule covers every
@@ -1088,7 +1094,6 @@ names the operation error base for each DAG error:
 | `DagDuplicateTaskError`      | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagForeignDependencyError`  | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagCycleError`              | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagInvalidTriggerRuleError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagPredicateError`          | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagCompletionError`         | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
 | `DagRegistrationClosedError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
@@ -1097,9 +1102,6 @@ Java appends `Exception` to exception type names. Go returns the corresponding
 error values. Each Go value matches `*durable.OperationError` through
 `errors.As`. Rust returns the corresponding `OperationError` value. Its
 `OperationErrorKind` identifies the DAG error.
-
-Java names `DagInvalidTriggerRuleError` as `DagInvalidTriggerRuleException`.
-Rust uses the `DagInvalidTriggerRule` variant of `OperationErrorKind`.
 
 The SDK must reconstruct these error types from checkpoints. This includes
 `DagRegistrationClosedError`. A nested DAG registration or predicate error
@@ -1153,7 +1155,7 @@ same context object inside its own durable operation.
 
 Registration closes when `register` returns. In JavaScript, it closes when the
 callback's returned promise resolves. Calling any task method on `d` after that
-point throws `DagRegistrationClosedError`. It fails the DAG.
+point throws `DagRegistrationClosedError` at the call.
 
 The error covers these cases:
 
@@ -1161,20 +1163,18 @@ The error covers these cases:
 - a task method called after an `await` in a task callback; and
 - a task method called from a stored reference to `d`.
 
+The DAG documentation states the rule: do not keep the DAG context after
+`register` returns. A task method called after that throws
+`DagRegistrationClosedError`.
+
 JavaScript, Python, and Go use `DagRegistrationClosedError`. Java uses
 `DagRegistrationClosedException`. Rust returns the corresponding
 `OperationError` value, identified by `OperationErrorKind`. The error is an
 operation error. The SDK reconstructs it from checkpoints like the other DAG
 errors.
 
-While the DAG runs, a late task-method call through a stored reference makes
-Rust record `DagRegistrationClosed` and fail the DAG.
-
-A stored reference can call a task method after the DAG has completed. No DAG
-is left to fail at that point. The SDK fails the execution with the same error,
-so the execution does not stay successful. Java uses
-`DagRegistrationClosedException`. Rust uses the corresponding
-`OperationErrorKind`.
+Rust `.name(...)` returns no error. After registration closes it records
+nothing and returns a handle that the scheduler never sees.
 
 ## 4. Task names and IDs
 
@@ -1293,7 +1293,9 @@ same scheduler barrier, then test whether any upstream has the requested state.
 `ANY_FAILED` and `ALL_FAILED` require at least one upstream.
 
 `ALL_SUCCESS` is the default. `defaultTriggerRule` in DAG config changes the
-default for tasks that do not call `.triggerRule(...)`.
+default for tasks that do not call `.triggerRule(...)`. The trigger-rule change
+adds `defaultTriggerRule` and `triggerRule`. The registration change adds
+neither.
 
 ### 5.3 `runIf` and skip reasons
 
@@ -1845,6 +1847,9 @@ the other SDKs.
 | `defaultTriggerRule` | Default trigger rule for tasks without an explicit rule                    |
 | `nesting`            | Default nesting for map and parallel tasks                                 |
 
+`defaultTriggerRule` is added with the trigger-rule change, not with the
+registration change.
+
 `nesting` uses the existing `NESTED` and `FLAT` values. A map or parallel
 operation config can override it.
 
@@ -2009,6 +2014,9 @@ Every implementation task uses the following sections:
 | T11  | Section 6.4 and each operation callback shape in section 3.2                  |
 | T12  | Sections 1, 2, 11, and the examples in section 2.2                            |
 
+The registration change does not add the trigger-rule API. The trigger-rule
+change adds `triggerRule`, the `TriggerRule` type, and `defaultTriggerRule`.
+
 ## 13. Decisions
 
 This section records the decisions that the earlier open questions held. Each
@@ -2108,20 +2116,22 @@ check for that error in native child contexts. JS, Go, and Rust have one, and it
 also covers the DAG context. So the DAG adds no check. Each SDK keeps its native
 behavior, and the DAG documentation states the rule.
 
-### 13.12 Unsupported trigger rule error name
+### 13.12 Trigger-rule API staging
 
-An unsupported trigger rule uses `DagInvalidTriggerRuleError` in every SDK.
-Java names it `DagInvalidTriggerRuleException`. Rust uses the
-`DagInvalidTriggerRule` variant of `OperationErrorKind`. The error is an
-operation error, with the base named in section 3.4.
+`triggerRule`, the `TriggerRule` type, and `defaultTriggerRule` are added with
+the trigger-rule change, not with the registration change. Sections 3.3, 5.2,
+and 9.1 keep their final definitions. The registration change adds no
+trigger-rule validation and no trigger-rule error.
 
-### 13.13 Late registration after the DAG has completed
+### 13.13 Late registration after `register` returns
 
-A stored reference to the DAG context can call a task method after the DAG has
-completed. No DAG is left to fail. The SDK fails the execution with
-`DagRegistrationClosedError`, so the execution does not stay successful. Java
-uses `DagRegistrationClosedException`, and Rust uses the corresponding
-`OperationErrorKind`.
+A task method called after registration closes throws
+`DagRegistrationClosedError` at the call. The DAG context must not be kept after
+`register` returns. The SDK records nothing on execution state and adds no
+replay handling. Java uses `DagRegistrationClosedException`, and Rust uses the
+existing `DagRegistrationClosed` path. Rust `.name(...)` returns no error. After
+registration closes it records nothing and returns a handle that the scheduler
+never sees.
 
 ### 13.14 Java entry point staging and concrete types
 
@@ -2142,3 +2152,10 @@ handles and the builder belong to the `durable` package.
 A `maxConcurrency` value below 1 is invalid. Java rejects it at build time,
 because its repository rule requires build-time validation of invalid values.
 The other SDKs document the rule and add no check.
+
+### 13.17 Developer misuse inside `register` is documented, not guarded
+
+A caught registration error leaves the DAG in a state the SDK does not check.
+The SDK adds no first-error record and no check at close. The documentation
+states the rule: do not catch errors from DAG task methods inside `register`.
+This keeps fewer states and matches 13.11.
