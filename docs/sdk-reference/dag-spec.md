@@ -864,7 +864,7 @@ The chainable methods work only while registration is open. `.after` and
 `.triggerRule` in every SDK except Rust, plus Java `.reads` and `.runIf`,
 called after registration closes throw `DagRegistrationClosedError`. Java
 throws `DagRegistrationClosedException`. Rust `.after`, `.trigger_rule`, and
-`.run_if` record nothing, as section 3.5 states.
+`.run_if` fail the execution, as section 3.5 states.
 
 Java declares all four chainable methods:
 
@@ -927,25 +927,26 @@ Every DAG error is also an operation error. This rule covers every
 registration error and `DagPredicateError`. The following table names the
 operation error base for each DAG error:
 
-| DAG error                    | JavaScript base         | Python base             | Java base                   | Go `errors.As` target     | Rust value       |
-| ---------------------------- | ----------------------- | ----------------------- | --------------------------- | ------------------------- | ---------------- |
-| `DagInvalidTaskNameError`    | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagDuplicateTaskError`      | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagForeignDependencyError`  | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagCycleError`              | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagPredicateError`          | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError` |
-| `DagRegistrationClosedError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | none             |
+| DAG error                    | JavaScript base         | Python base             | Java base                   | Go `errors.As` target     | Rust value        |
+| ---------------------------- | ----------------------- | ----------------------- | --------------------------- | ------------------------- | ----------------- |
+| `DagInvalidTaskNameError`    | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError`  |
+| `DagDuplicateTaskError`      | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError`  |
+| `DagForeignDependencyError`  | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError`  |
+| `DagCycleError`              | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError`  |
+| `DagPredicateError`          | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | `OperationError`  |
+| `DagRegistrationClosedError` | `DurableOperationError` | `DurableOperationError` | `DurableOperationException` | `*durable.OperationError` | execution failure |
 
 Java appends `Exception` to exception type names. Go returns the corresponding
 error values. Each Go value matches `*durable.OperationError` through
 `errors.As`. Rust returns the corresponding `OperationError` value. Its
 `OperationErrorKind` identifies the DAG error.
 
-Rust has no `DagRegistrationClosedError`, because a late Rust call returns no
-error. Section 3.5 gives the Rust behavior.
+A late Rust call returns no error. Rust records a fatal
+`DagRegistrationClosed` error that names the task, and the execution fails.
+Section 3.5 gives the Rust behavior.
 
 The SDK must reconstruct these error types from checkpoints. This includes
-`DagRegistrationClosedError` in the SDKs that have it.
+`DagRegistrationClosedError` in JavaScript, Python, Java, and Go.
 
 ### 3.5 Context misuse and late registration
 
@@ -1017,10 +1018,11 @@ JavaScript, Python, and Go use `DagRegistrationClosedError`. Java uses
 `DagRegistrationClosedException`. The error is an operation error. The SDK
 reconstructs it from checkpoints like the other DAG errors.
 
-Rust has no `DagRegistrationClosedError`. Rust `.name(...)` returns no error.
-After registration closes it records nothing and returns a handle that the
-scheduler never sees. Rust `.after`, `.trigger_rule`, and `.run_if` called after
-registration closes also record nothing.
+Rust `.name(...)` returns no error. After registration closes, Rust
+`.name(...)`, `.after`, `.trigger_rule`, and `.run_if` record a fatal
+`DagRegistrationClosed` error that names the task. The execution fails. This is
+the same path as the Rust context-usage error in the table above. So a late
+Rust call fails the execution, like an uncaught late call in the other SDKs.
 
 ## 4. Task names and IDs
 
@@ -1698,6 +1700,12 @@ trigger rules allow. To finish when enough of several attempts succeed, use
 Registration and predicate errors fail the DAG operation. They do not produce a
 successful `DagResult` for that DAG.
 
+This holds when the registration error leaves `register`. Catching an error
+from a DAG task method inside `register` is developer misuse that section 3.4
+forbids. The SDK does not check the graph after a caught registration error
+(decision 13.17). Rust task methods throw no error, so Rust always reports the
+first registration failure from the DAG.
+
 An error that the `register` callback itself throws reaches the caller as the
 native child-context error, as it does for a `runInChildContext` callback. The
 DAG registration errors in section 3.4 keep their own types.
@@ -1873,10 +1881,10 @@ A task method called after registration closes throws
 SDK except Rust, plus Java `.reads` and `.runIf`, called after registration
 closes throw the same error. The
 DAG context and task handles must not be used for registration after
-`register` returns. The SDK records nothing on execution state and adds no
-replay handling. Java uses `DagRegistrationClosedException`. Rust has no
-`DagRegistrationClosedError`. Rust `.name(...)`, `.after`, `.trigger_rule`, and
-`.run_if` return no error. After registration closes they record nothing.
+`register` returns. The SDK adds no replay handling. Java uses
+`DagRegistrationClosedException`. Rust `.name(...)`, `.after`, `.trigger_rule`,
+and `.run_if` return no error. After registration closes they record a fatal
+`DagRegistrationClosed` error that names the task, and the execution fails.
 
 ### 13.14 Java entry point staging and concrete types
 
@@ -2007,8 +2015,8 @@ assertion.
 
 `.after` and `.triggerRule` in every SDK except Rust, plus Java `.reads` and
 `.runIf`, called after registration closes throw `DagRegistrationClosedError`,
-as decision 13.13 states. Rust `.after`, `.trigger_rule`, and `.run_if` record
-nothing. These rules add no new state.
+as decision 13.13 states. Rust `.after`, `.trigger_rule`, and `.run_if` fail
+the execution. These rules add no new state.
 
 ### 13.25 A throwing `runIf` predicate
 
