@@ -86,6 +86,7 @@ nav = [
       { "Durable Execution Telemetry" = [
         { "Durable Execution Telemetry" = "sdk-reference/observability/telemetry/index.md" },
         { "Exporter" = "sdk-reference/observability/telemetry/exporter.md" },
+        { "Custom Exporter" = "sdk-reference/observability/telemetry/custom-exporter.md" },
         { "MCP Server" = "sdk-reference/observability/telemetry/mcp.md" },
       ]},
     ]},

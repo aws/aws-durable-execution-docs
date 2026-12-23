@@ -192,24 +192,35 @@ fields executionName, status, durationMs
 ## Choose exporters
 
 Log groups do not suit questions across thousands of executions, such as the slowest
-step in the last week. The exporter ships with 13 destinations, so you can send records
+step in the last week. The exporter ships with 14 destinations, so you can send records
 where those questions are cheap to answer:
 
-| Destination               | Exporter                 | Use it for                                   |
-| ------------------------- | ------------------------ | -------------------------------------------- |
-| Function's own log group  | `LambdaLogExporter`      | Getting started with no setup                |
-| Any CloudWatch log group  | `CloudWatchLogsExporter` | Collecting records from many functions       |
-| Amazon S3                 | `S3Exporter`             | Amazon Athena SQL and long-term retention    |
-| Amazon DynamoDB           | `DynamoDBExporter`       | Fast lookup by execution and live dashboards |
-| Amazon Aurora             | `AuroraExporter`         | Joining workflow data with business data     |
-| Amazon Redshift           | `RedshiftExporter`       | Analytics across functions at scale          |
-| Amazon OpenSearch Service | `OpenSearchExporter`     | Full-text search and dashboards              |
-| Amazon EventBridge        | `EventBridgeExporter`    | Alerting and remediation on failure          |
-| Amazon Data Firehose      | `FirehoseExporter`       | Delivery to S3, Splunk, or third parties     |
-| Amazon SQS                | `SQSExporter`            | Downstream processing                        |
-| Any OTLP endpoint         | `OTelExporter`           | Third-party observability platforms          |
-| Any HTTPS endpoint        | `HttpExporter`           | Custom backends and webhooks                 |
-| File system or Amazon EFS | `FileExporter`           | Local development and EFS persistence        |
+| Destination                    | Exporter                 | Use it for                                       |
+| ------------------------------ | ------------------------ | ------------------------------------------------ |
+| Function's own log group       | `LambdaLogExporter`      | Getting started with no setup                    |
+| Any CloudWatch log group       | `CloudWatchLogsExporter` | Collecting records from many functions           |
+| Amazon S3                      | `S3Exporter`             | Amazon Athena SQL and long-term retention        |
+| Amazon DynamoDB                | `DynamoDBExporter`       | Fast lookup by execution and live dashboards     |
+| Amazon Aurora                  | `AuroraExporter`         | Joining workflow data with business data         |
+| Amazon Redshift                | `RedshiftExporter`       | Analytics across functions at scale              |
+| Amazon OpenSearch Service      | `OpenSearchExporter`     | Full-text search and dashboards                  |
+| Elasticsearch or Elastic Cloud | `ElasticExporter`        | Search and dashboards with API key or basic auth |
+| Amazon EventBridge             | `EventBridgeExporter`    | Alerting and remediation on failure              |
+| Amazon Data Firehose           | `FirehoseExporter`       | Delivery to S3, Splunk, or third parties         |
+| Amazon SQS                     | `SQSExporter`            | Downstream processing                            |
+| Any OTLP endpoint              | `OTelExporter`           | Third-party observability platforms              |
+| Any HTTPS endpoint             | `HttpExporter`           | Custom backends and webhooks                     |
+| File system or Amazon EFS      | `FileExporter`           | Local development and EFS persistence            |
+
+`ElasticExporter` writes to Elastic Cloud Hosted, Elastic Cloud Serverless, or a
+self-managed Elasticsearch cluster. It is available in TypeScript, Python, Java, Go, and
+Rust. It uses an API key by default and also supports HTTP basic authentication. It does
+not use AWS SigV4. Create an index template before the first export, with
+`"dynamic": false` and explicit mappings for the record fields. The `input`, `output`,
+and `operations[].result` fields hold arbitrary JSON, so dynamic mapping can reject a
+later record when one of these values changes JSON type. Use a regular index or an
+alias, not a data stream. The exporter does not create the index, the template, or a
+lifecycle policy.
 
 The plugin sends each record to every configured exporter. If one exporter fails, the
 others still receive the record. TypeScript, Java, and Go send to the exporters
@@ -471,61 +482,13 @@ limit. Override a limit with the exporter's maximum record size setting.
 
 ## Custom exporters
 
-To send records somewhere else, implement the exporter interface. The plugin calls
-`export` with each record. It calls `flush` at the end of each sampled-in invocation,
-and never at the same time as `export`. In TypeScript's `on-change` mode, an operation
-change that arrives during or after that flush triggers another `flush`, so write
-`flush` to allow repeated calls. An exporter that sets a maximum record size receives a
-trimmed copy when a record is larger.
+Implement the exporter interface to send records to a destination the SDK does not ship.
+The plugin calls `export` with each record and isolates exporter failures from the
+execution. A custom exporter can set a size limit, render a destination-specific
+payload, and flush buffered records.
 
-=== "TypeScript"
-
-    ```typescript
-    interface TelemetryExporter {
-      export(record: DurableExecutionTelemetryRecord): Promise<void>;
-      flush?(): Promise<void>;
-      maxRecordSizeBytes?: number;
-      render?(record: DurableExecutionTelemetryRecord): unknown;
-    }
-    ```
-
-    The size limit measures the output of `render` when you provide it.
-
-=== "Python"
-
-    ```python
-    class TelemetryExporter(Protocol):
-        max_record_size_bytes: int | None
-
-        def render(self, record: dict) -> Any: ...
-        def export(self, record: dict) -> None: ...
-        def flush(self) -> None: ...
-    ```
-
-    All three methods are required. `export` is synchronous and runs on a background
-    thread. Return the record from `render` to size it as is.
-
-=== "Java"
-
-    ```java
-    public interface TelemetryExporter {
-        void export(DurableExecutionTelemetryRecord record);
-        default void flush() {}
-        default Integer maxRecordSizeBytes() { return null; }
-        default Object render(DurableExecutionTelemetryRecord record) { return record.toWireMap(); }
-    }
-    ```
-
-=== "Go"
-
-    ```go
-    type Exporter interface {
-        Export(ctx context.Context, record Record) error
-    }
-    ```
-
-    Implement `Flusher` to receive `Flush(ctx context.Context) error`, and
-    `SizeLimiter` to set `MaxRecordSizeBytes() int`.
+[Write a custom exporter](custom-exporter.md) shows the interface, a working example, and
+the registration steps.
 
 ## Executions that end outside your function
 
