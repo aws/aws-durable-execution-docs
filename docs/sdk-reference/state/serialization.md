@@ -1107,16 +1107,17 @@ default.
 
 ### Set as the default for the handler
 
-When you want every step result, child-context result, invoke result, and
-waitForCondition result in the handler to use the FileSystem serdes, configure it
-once with `configureSerdes`.
+When you want step results, child-context results, and waitForCondition results in
+the handler to use the FileSystem serdes, configure it once with `configureSerdes`.
 
 === "TypeScript"
 
-    `defaultSerdes` applies to step, child-context and waitForCondition results. It does
-    not apply to `invoke`. The invoked function reads its event and writes its result as
-    plain JSON, so an invoke uses JSON unless the call sets `payloadSerdes` or
-    `resultSerdes`. It does not apply to callbacks either; set
+    `defaultSerdes` applies to step, child-context, and waitForCondition results, and to
+    invoke payloads and results. An invoke sends its payload to the invoked function as
+    the event and reads the function's plain JSON result. If the default is not plain
+    JSON (for example `createFileSystemSerdes`), set `payloadSerdes` and `resultSerdes`
+    on the invoke call to a plain JSON serdes, such as the SDK's exported
+    `defaultSerdes`. `defaultSerdes` does not apply to callbacks; set
     `defaultCallbackDeserializer` for those.
 
     ```typescript
