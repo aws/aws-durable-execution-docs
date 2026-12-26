@@ -441,13 +441,13 @@ invalid argument to an SDK operation, such as a negative duration.
 When you [configure a step](../operations/step.md#stepconfig) with at-most-once
 semantics, the SDK runs the step body at most once per retry attempt. If Lambda is
 interrupted after the step body starts but before the SDK checkpoints the result, the
-SDK does not re-run the step on the next invocation. Instead, it throws a
-step-interrupted exception.
+SDK does not re-run that attempt. Instead, it passes a step-interrupted error to the
+step's retry strategy. If the strategy retries, the step body runs again.
 
-Use at-most-once semantics for operations with side effects that must not run more than
-once, such as charging a payment or sending a notification. When you catch a
-step-interrupted exception, check the external system to determine whether the operation
-succeeded before deciding how to proceed.
+For operations with side effects that must not run more than once, such as charging a
+payment or sending a notification, combine at-most-once semantics with a no-retry
+strategy. When you catch a step-interrupted exception, check the external system to
+determine whether the operation succeeded before deciding how to proceed.
 
 === "TypeScript"
 
