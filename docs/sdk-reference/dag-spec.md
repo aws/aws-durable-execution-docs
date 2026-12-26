@@ -1018,11 +1018,13 @@ reconstructs it from checkpoints like the other DAG errors.
 
 Rust task methods and task builder methods return no error. A Rust task
 exists only after `.name(...)`. After registration closes, `.name(...)` and
-every method on a named builder or a handle record a fatal
-`DagRegistrationClosedError` that names the task. The execution fails. These
-methods include `.deps(...)`, `.after`, `.run_if`, and the native config
-methods, such as `retry_strategy` and `serdes`. `.trigger_rule` follows the
-same rule when it is added (section 12). This is the same path as the Rust
+the methods that change a task record a fatal `DagRegistrationClosedError`
+that names the task. The execution fails. These are the methods on a named
+builder, such as `.deps(...)`, `.after`, `.run_if`, and the native config
+methods `retry_strategy` and `serdes`, and `TaskHandle::after`.
+`TaskHandle::name` and `TaskHandle::task_id` never fail. A task callback reads
+a dependency through its handle after `register` returns (section 3.2).
+`.trigger_rule` follows the same rule when it is added (section 12). This is the same path as the Rust
 context-usage error in the table above.
 
 A late Rust task method, such as `d.step(f)`, records nothing. A setter on an
@@ -1031,7 +1033,7 @@ these calls have no task to fail.
 
 In the other SDKs, a late call inside a task callback fails only that task,
 unless the callback catches the error. In Rust, a late `.name(...)` call or a
-late method on a named builder or a handle fails the execution.
+late call that changes a task fails the execution.
 
 ## 4. Task names and IDs
 
@@ -1222,9 +1224,17 @@ const result = await context.dag("order", (d) => {
 
 If `runIf` throws, the DAG fails at once with `DagPredicateError`. The task
 whose predicate threw gets no terminal state. The scheduler starts no new task.
-The DAG container fails without waiting for running tasks. The SDK sends them
-no abort signal. A running operation can still finish and write its own
-checkpoint. Replay of the failed container returns the recorded error and
+The DAG container fails without waiting for running tasks. The DAG adds no
+stop logic of its own. Running tasks get what a failed native child context
+already does to the operations under it:
+
+- JavaScript aborts `StepContext.signal` for those operations and drops every
+  checkpoint they send after the failure.
+- Python rejects every checkpoint those operations send after the failure.
+- Rust stops the work still running in the scope when the body ends.
+- Java and Go apply their own native child-context rules.
+
+Replay of the failed container returns the recorded error and
 reads no task checkpoint (section 8.2). Compensation tasks must not run
 because of this failure. Decision 13.25 gives the reasons.
 
@@ -1366,7 +1376,12 @@ The completion reasons are:
       THandles extends Record<string, AnyTaskHandle> = Record<never, never>,
     > {
       readonly tasks: {
-        readonly [K in keyof THandles]: TaskExecution<ResultOf<THandles[K]>>;
+        readonly [K in keyof THandles as THandles[K] extends TaskHandle<
+          infer TName,
+          unknown
+        >
+          ? TName
+          : never]: TaskExecution<ResultOf<THandles[K]>>;
       } & Readonly<Record<string, TaskExecution<unknown> | undefined>>;
 
       succeeded(): TaskExecution<unknown>[];
@@ -1382,9 +1397,11 @@ The completion reasons are:
     ```
 
     The SDK builds `tasks` with `Object.create(null)`. So task names such as
-    `__proto__` and `constructor` are ordinary keys. Every registered task has
-    a key, so a handle key is required in the type. A name that `register` did
-    not return uses the open `Record` part, which can be `undefined`.
+    `__proto__` and `constructor` are ordinary keys. The SDK fills `tasks` by
+    task name. So the type keys each returned handle by its task name, not by
+    its key in the returned record, as `DepsMap` does. That entry is required,
+    because every registered task has a key. Any other name uses the open
+    `Record` part, which can be `undefined`.
     `result`, `error`, and `skipReason` are `undefined` unless the status is
     `SUCCEEDED`, `FAILED`, or `SKIPPED`, respectively. The SDK exposes task
     outcomes only through `tasks`.
@@ -1720,8 +1737,9 @@ successful `DagResult` for that DAG.
 
 This holds when the registration error leaves `register`. Catching an error
 from a DAG task method inside `register` is developer misuse that section 3.4
-forbids. The SDK does not check the graph after a caught registration error
-(decision 13.17). Rust task methods return no error, so Rust always reports the
+forbids. After a caught registration error, the SDK keeps the partial graph.
+It still checks that graph for cycles when registration closes (decision
+13.17). Rust task methods return no error, so Rust always reports the
 first registration failure from the DAG.
 
 An error that the `register` callback itself throws reaches the caller as the
@@ -1911,9 +1929,9 @@ A task method called after registration closes throws
 `DagRegistrationClosedError` at the call. Section 3.5 lists the chainable
 handle methods that throw the same error. Java uses
 `DagRegistrationClosedException`. In Rust, a late `.name(...)` call or a late
-method on a named builder or a handle fails the execution instead (section
-3.5). The DAG context and task handles must not be used for registration after
-`register` returns. The SDK adds no replay handling.
+call that changes a task fails the execution instead (section 3.5). The DAG
+context and task handles must not be used for registration after `register`
+returns. The SDK adds no replay handling.
 
 ### 13.14 Java entry point staging and concrete types
 
@@ -1937,8 +1955,10 @@ add no check.
 
 ### 13.17 Developer misuse inside `register` is documented, not guarded
 
-A caught registration error leaves the DAG in a state the SDK does not check.
-The SDK adds no first-error record and no check at close. The documentation
+A caught registration error leaves a partial graph. The SDK keeps it and
+adds no first-error record. When registration closes, the SDK still runs the
+cycle check on that graph, as it does for every DAG. So a caught duplicate
+followed by a cycle fails with `DagCycleError`. The documentation
 states the rule: do not catch errors from DAG task methods inside `register`.
 This keeps fewer states and matches 13.11.
 
@@ -2052,12 +2072,14 @@ assertion.
 ### 13.25 A throwing `runIf` predicate
 
 When `runIf` throws, the DAG fails at once with `DagPredicateError`. The DAG
-container fails without waiting for running tasks. The SDK sends no abort
-signal. A running operation can still finish and write its own checkpoint.
+container fails without waiting for running tasks. The DAG adds no stop logic.
+Running tasks get what a failed native child context does in each SDK
+(section 5.3).
 
 The reasons are:
 
-1. An abort signal needs a new argument or a new API on every task callback.
+1. The native child-context failure already handles operations that still run
+    under it. So the DAG needs no new signal or API on task callbacks.
 1. Replay of a failed DAG container returns its recorded error. It does not
     run `register` and reads no task checkpoint (section 8.2). So a task that
     finishes after the failure changes no DAG outcome.
