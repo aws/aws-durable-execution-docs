@@ -1,4 +1,5 @@
 use aws_durable_execution_sdk as durable;
+use durable::builders::RetryStrategyConfig;
 use durable::{OperationErrorKind, StepErrorKind, StepSemantics};
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +29,7 @@ async fn handler(
         .step(move |_| async move { Ok(charge_payment(amount)) })
         .name("charge-payment")
         .semantics(StepSemantics::AtMostOncePerRetry)
+        .retry_strategy_config(RetryStrategyConfig::no_retry())
         .await;
 
     match result {
