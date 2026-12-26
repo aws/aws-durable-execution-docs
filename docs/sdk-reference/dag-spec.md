@@ -1229,7 +1229,7 @@ stop logic of its own. Running tasks get what a failed native child context
 already does to the operations under it:
 
 - JavaScript aborts `StepContext.signal` for those operations and drops every
-  checkpoint they send after the failure.
+    checkpoint they send after the failure.
 - Python rejects every checkpoint those operations send after the failure.
 - Rust stops the work still running in the scope when the body ends.
 - Java and Go apply their own native child-context rules.
