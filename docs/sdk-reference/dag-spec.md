@@ -1372,6 +1372,16 @@ The completion reasons are:
     ```ts
     type ResultOf<H> = H extends TaskHandle<string, infer R> ? R : never;
 
+    type IsUnion<T, TAll = T> = T extends unknown
+      ? [TAll] extends [T] ? false : true
+      : never;
+
+    // One fixed string. `string`, a pattern, or a union gives `never`.
+    type FixedName<N extends string> =
+      Record<never, never> extends Record<N, unknown> ? never
+      : true extends IsUnion<N> ? never
+      : N;
+
     interface DagResult<
       THandles extends Record<string, AnyTaskHandle> = Record<never, never>,
     > {
@@ -1380,7 +1390,7 @@ The completion reasons are:
           infer TName,
           unknown
         >
-          ? TName
+          ? FixedName<TName>
           : never]: TaskExecution<ResultOf<THandles[K]>>;
       } & Readonly<Record<string, TaskExecution<unknown> | undefined>>;
 
@@ -1400,8 +1410,11 @@ The completion reasons are:
     `__proto__` and `constructor` are ordinary keys. The SDK fills `tasks` by
     task name. So the type keys each returned handle by its task name, not by
     its key in the returned record, as `DepsMap` does. That entry is required,
-    because every registered task has a key. Any other name uses the open
-    `Record` part, which can be `undefined`.
+    because every registered task has a key. The type adds it only when the
+    name is one fixed string. A name built at run time, such as
+    `` `charge_${id}` ``, or a name such as `flag ? "fast" : "slow"`, adds no
+    typed entry, because the type cannot tell which name the task has. Every
+    other name uses the open `Record` part, which can be `undefined`.
     `result`, `error`, and `skipReason` are `undefined` unless the status is
     `SUCCEEDED`, `FAILED`, or `SKIPPED`, respectively. The SDK exposes task
     outcomes only through `tasks`.
