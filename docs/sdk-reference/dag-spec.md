@@ -120,12 +120,12 @@ The entry point runs the graph as a child context. The child context has SubType
     `.default_trigger_rule(...)`, and `.nesting(...)`. `max_concurrency`
     defaults to 40 when it is omitted.
 
-The JavaScript `register` callback returns a record of handles. The record
-provides result types only. The SDK does not use it to order or identify tasks.
+The JavaScript `register` callback returns a record of handles. The SDK does
+not use it to order or identify tasks, and it does not type `DagResult.tasks`
+(decision 13.26).
 A JavaScript registration callback may be async. Each task method still runs
 synchronously when it is called. Registration closes when the callback's
-returned promise resolves. When the callback returns `void` or `Promise<void>`,
-`THandles` stays `Record<never, never>`, so a task result such as
+returned promise resolves. A task result such as
 `result.tasks.someTask?.result` has type `unknown`.
 
 Python, Java, Go, and Rust use their native optional-configuration style. Go
@@ -148,7 +148,7 @@ DAGs or a DAG next to other work, use a `map` task or a child-context task.
       return { fetch };
     });
 
-    const value = result.tasks.fetch.result;
+    const value = result.tasks.fetch?.result; // unknown
     ```
 
 === "Python"
@@ -1325,8 +1325,10 @@ The completion reasons are:
 
 === "TypeScript"
 
-    `register` returns a record of handles. `DagResult` maps those handles to
-    typed task outcomes:
+    `register` returns a record of handles. Every `tasks` entry can be
+    `undefined` and has an `unknown` result (decision 13.26). A typed result
+    comes from `deps` in a dependent task, or from the value the DAG's caller
+    returns:
 
     ```ts
     const result = await context.dag("diamond", (d) => {
@@ -1343,9 +1345,9 @@ The completion reasons are:
       return { fetch, doubled };
     });
 
-    result.tasks.doubled.result; // number | undefined
-    result.tasks.doubled.status; // TaskStatus
-    result.tasks["other"]?.result; // unknown
+    result.tasks.doubled?.result; // unknown
+    result.tasks.doubled?.status; // TaskStatus | undefined
+    result.tasks["toString"]?.result; // unknown
     ```
 
     Each task entry is a `TaskExecution<T>`:
@@ -1370,29 +1372,10 @@ The completion reasons are:
     The runtime object is `DagResult<THandles>`:
 
     ```ts
-    type ResultOf<H> = H extends TaskHandle<string, infer R> ? R : never;
-
-    type IsUnion<T, TAll = T> = T extends unknown
-      ? [TAll] extends [T] ? false : true
-      : never;
-
-    // One fixed string. `string`, a pattern, or a union gives `never`.
-    type FixedName<N extends string> =
-      Record<never, never> extends Record<N, unknown> ? never
-      : true extends IsUnion<N> ? never
-      : N;
-
     interface DagResult<
       THandles extends Record<string, AnyTaskHandle> = Record<never, never>,
     > {
-      readonly tasks: {
-        readonly [K in keyof THandles as THandles[K] extends TaskHandle<
-          infer TName,
-          unknown
-        >
-          ? FixedName<TName>
-          : never]: TaskExecution<ResultOf<THandles[K]>>;
-      } & Readonly<Record<string, TaskExecution<unknown> | undefined>>;
+      readonly tasks: Readonly<Record<string, TaskExecution<unknown> | undefined>>;
 
       succeeded(): TaskExecution<unknown>[];
       failed(): TaskExecution<unknown>[];
@@ -1407,14 +1390,10 @@ The completion reasons are:
     ```
 
     The SDK builds `tasks` with `Object.create(null)`. So task names such as
-    `__proto__` and `constructor` are ordinary keys. The SDK fills `tasks` by
-    task name. So the type keys each returned handle by its task name, not by
-    its key in the returned record, as `DepsMap` does. That entry is required,
-    because every registered task has a key. The type adds it only when the
-    name is one fixed string. A name built at run time, such as
-    `` `charge_${id}` ``, or a name such as `flag ? "fast" : "slow"`, adds no
-    typed entry, because the type cannot tell which name the task has. Every
-    other name uses the open `Record` part, which can be `undefined`.
+    `__proto__` and `constructor` are ordinary keys at run time. In the
+    type, a dot read of a name such as `toString` gives the built-in method.
+    So such a name is read with brackets: `result.tasks["toString"]`.
+    `THandles` records the returned handles and does not type `tasks`.
     `result`, `error`, and `skipReason` are `undefined` unless the status is
     `SUCCEEDED`, `FAILED`, or `SKIPPED`, respectively. The SDK exposes task
     outcomes only through `tasks`.
@@ -2099,3 +2078,14 @@ The reasons are:
 1. A throwing predicate is a code error. It fails the DAG whether the running
     tasks finish or not. So waiting for them adds a state and changes no DAG
     outcome.
+
+### 13.26 `DagResult.tasks` entries are untyped
+
+In JavaScript, every `DagResult.tasks` entry can be `undefined` and has an
+`unknown` result. A typed entry per returned handle needs the task name as one
+fixed string. A name built at run time, a union of names, a name such as
+`toString`, and a name that is a type parameter each broke that typing. So the
+type keeps one rule for every name. A typed result comes from `deps` in a
+dependent task, or from the value that the DAG's caller returns (section 6.2).
+The handle type keeps its task name and result type in the built declarations,
+so `deps` stays typed.
