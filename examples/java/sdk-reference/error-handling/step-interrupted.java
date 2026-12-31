@@ -5,6 +5,7 @@ import software.amazon.lambda.durable.TypeToken;
 import software.amazon.lambda.durable.config.StepConfig;
 import software.amazon.lambda.durable.config.StepSemantics;
 import software.amazon.lambda.durable.exception.StepInterruptedException;
+import software.amazon.lambda.durable.retry.RetryStrategies;
 
 public class StepInterrupted extends DurableHandler<Map<String, Object>, Map<String, Object>> {
 
@@ -12,6 +13,7 @@ public class StepInterrupted extends DurableHandler<Map<String, Object>, Map<Str
     public Map<String, Object> handleRequest(Map<String, Object> event, DurableContext context) {
         StepConfig config = StepConfig.builder()
                 .semanticsPerRetry(StepSemantics.AT_MOST_ONCE_PER_RETRY)
+                .retryStrategy(RetryStrategies.Presets.NO_RETRY)
                 .build();
         try {
             Map<String, Object> result = context.step(
