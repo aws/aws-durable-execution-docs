@@ -448,6 +448,8 @@ For operations with side effects that must not run more than once, such as charg
 payment or sending a notification, combine at-most-once semantics with a no-retry
 strategy. When you catch a step-interrupted exception, check the external system to
 determine whether the operation succeeded before deciding how to proceed.
+A timeout or a lost reply from the external system also leaves the result unknown, even
+though the step was not interrupted, so check there too before trying again.
 
 === "TypeScript"
 
